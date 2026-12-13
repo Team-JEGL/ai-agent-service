@@ -1,0 +1,22 @@
+complexity:
+  LongParameterList:
+    functionThreshold: 7
+    # The inference service coordinates every port of the call; Spring tests inject many collaborators.
+    constructorThreshold: 11
+  TooManyFunctions:
+    thresholdInFiles: 15
+    thresholdInClasses: 15
+style:
+  ThrowsCount:
+    # Problem responses are raised where each refusal is decided.
+    max: 4
+  MaxLineLength:
+    # Same limit as ktlint.
+    maxLineLength: 140
+  ReturnCount:
+    max: 3
+  MagicNumber:
+    ignorePropertyDeclaration: true
+    ignoreLocalVariableDeclaration: true
+    ignoreNamedArgument: true
+    ignoreNumbers: ['-1', '0', '1', '2', '3', '4', '5', '7', '10', '15', '16', '20', '24', '25', '30', '32', '35', '48', '60', '90', '100', '200', '255', '400', '401', '403', '404', '405', '409', '415', '422', '429', '500', '503', '504', '600', '900', '0x7000L', '0x1000']

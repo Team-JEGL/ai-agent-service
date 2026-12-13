@@ -1,0 +1,34 @@
+package com.github.teamjegl.ai.agent
+
+import org.springframework.boot.context.properties.ConfigurationProperties
+import java.time.Duration
+
+@ConfigurationProperties("ai.agent")
+data class AgentProperties(
+    val security: Security,
+    val task: Task = Task(),
+    val gateway: Gateway = Gateway(),
+) {
+    /** SAS verification values. Scopes are placeholders until the SAS registration contract. */
+    data class Security(
+        val issuer: String,
+        val jwkSetUri: String = "",
+        val audience: String = "ai-agent-service",
+        val adminScope: String = "ai.agent:admin",
+        val permitScope: String = "ai.task:read",
+        val permitCallers: Set<String> = setOf("ai-gateway"),
+    )
+
+    data class Task(
+        val ttl: Duration = Duration.ofMinutes(5),
+    )
+
+    /** Gateway client. Retry rules follow ai-gateway/README.md (503·504: at most 2 retries). */
+    data class Gateway(
+        val baseUrl: String = "http://localhost:8080",
+        val timeout: Duration = Duration.ofSeconds(15),
+        val audience: String = "ai-gateway",
+        val maxRetries: Int = 2,
+        val keyRetention: Duration = Duration.ofHours(24),
+    )
+}
