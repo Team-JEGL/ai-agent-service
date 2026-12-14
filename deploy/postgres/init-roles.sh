@@ -32,6 +32,36 @@ AI_AGENT_MIGRATION_DB_USER="${AI_AGENT_MIGRATION_DB_USER:-ai_agent_migrator}"
 AI_AGENT_DB_USER="${AI_AGENT_DB_USER:-ai_agent_app_login}"
 AI_AGENT_AUDIT_PURGE_DB_USER="${AI_AGENT_AUDIT_PURGE_DB_USER:-ai_agent_audit_purger_login}"
 
+validate_distinct_roles() {
+  local -a entries=(
+    "NOLOGIN functional role (ai_gateway_app):ai_gateway_app"
+    "NOLOGIN functional role (ai_gateway_audit_purger):ai_gateway_audit_purger"
+    "NOLOGIN functional role (ai_agent_app):ai_agent_app"
+    "NOLOGIN functional role (ai_agent_audit_purger):ai_agent_audit_purger"
+    "AI_GATEWAY_MIGRATION_DB_USER:${AI_GATEWAY_MIGRATION_DB_USER}"
+    "AI_GATEWAY_DB_USER:${AI_GATEWAY_DB_USER}"
+    "AI_GATEWAY_AUDIT_PURGE_DB_USER:${AI_GATEWAY_AUDIT_PURGE_DB_USER}"
+    "AI_AGENT_MIGRATION_DB_USER:${AI_AGENT_MIGRATION_DB_USER}"
+    "AI_AGENT_DB_USER:${AI_AGENT_DB_USER}"
+    "AI_AGENT_AUDIT_PURGE_DB_USER:${AI_AGENT_AUDIT_PURGE_DB_USER}"
+  )
+  local i j left_label left_val right_label right_val
+  for ((i = 0; i < ${#entries[@]}; i++)); do
+    left_label="${entries[i]%%:*}"
+    left_val="${entries[i]#*:}"
+    for ((j = i + 1; j < ${#entries[@]}; j++)); do
+      right_label="${entries[j]%%:*}"
+      right_val="${entries[j]#*:}"
+      if [[ "$left_val" == "$right_val" ]]; then
+        echo "ERROR: PostgreSQL role name collision ('$left_val') between $left_label and $right_label. Migration, runtime app, and audit purge login names must all be distinct and must not match NOLOGIN functional roles." >&2
+        exit 1
+      fi
+    done
+  done
+}
+
+validate_distinct_roles
+
 PSQL_BIN="${PSQL_BIN:-psql}"
 PSQL_ADMIN_ARGS=(-v ON_ERROR_STOP=1)
 if [[ -n "${POSTGRES_USER:-}" ]]; then
@@ -49,16 +79,20 @@ provision_service() {
   local purger_user="$8"
   local purger_password="$9"
 
+  PG_INIT_MIGRATOR_PASSWORD="$migrator_password" \
+  PG_INIT_APP_PASSWORD="$app_password" \
+  PG_INIT_PURGER_PASSWORD="$purger_password" \
   "$PSQL_BIN" "${PSQL_ADMIN_ARGS[@]}" --dbname postgres \
     -v db_name="$db_name" \
     -v app_role="$app_role" \
     -v purger_role="$purger_role" \
     -v migrator_user="$migrator_user" \
-    -v migrator_password="$migrator_password" \
     -v app_user="$app_user" \
-    -v app_password="$app_password" \
-    -v purger_user="$purger_user" \
-    -v purger_password="$purger_password" <<'SQL'
+    -v purger_user="$purger_user" <<'SQL'
+\getenv migrator_password PG_INIT_MIGRATOR_PASSWORD
+\getenv app_password PG_INIT_APP_PASSWORD
+\getenv purger_password PG_INIT_PURGER_PASSWORD
+
 SELECT format('CREATE ROLE %I NOLOGIN', :'app_role')
 WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'app_role')\gexec
 
