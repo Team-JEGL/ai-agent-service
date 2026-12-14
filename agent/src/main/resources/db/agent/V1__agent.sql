@@ -115,10 +115,17 @@ CREATE TABLE ai_admin_audit (
 
 CREATE INDEX ai_admin_audit_time_idx ON ai_admin_audit (occurred_at);
 
+-- Least-privilege runtime grants for ai_agent_app (non-owner, non-superuser).
+GRANT SELECT, INSERT, UPDATE ON ai_agent, ai_kill_switch_release_approval, ai_agent_outbox TO ai_agent_app;
+GRANT SELECT, UPDATE ON ai_kill_switch TO ai_agent_app;
+GRANT SELECT, INSERT ON ai_task TO ai_agent_app;
+GRANT USAGE, SELECT ON SEQUENCE ai_agent_outbox_sequence_number_seq TO ai_agent_app;
+
 REVOKE ALL ON ai_admin_audit FROM PUBLIC;
 GRANT SELECT, INSERT ON ai_admin_audit TO ai_agent_app;
+REVOKE UPDATE, DELETE, TRUNCATE ON ai_admin_audit FROM ai_agent_app;
 GRANT SELECT, DELETE ON ai_admin_audit TO ai_agent_audit_purger;
-REVOKE UPDATE, TRUNCATE ON ai_admin_audit FROM ai_agent_audit_purger;
+REVOKE INSERT, UPDATE, TRUNCATE ON ai_admin_audit FROM ai_agent_audit_purger;
 
 CREATE FUNCTION ai_admin_audit_append_only() RETURNS trigger AS $$
 BEGIN

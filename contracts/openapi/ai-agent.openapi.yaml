@@ -289,6 +289,9 @@ components:
     InferencePermit:
       type: object
       additionalProperties: false
+      description: |
+        Gateway 실행 직전 펜스 검증에 사용하는 단기 실행 허가.
+        9개 필드는 모두 필수(non-null)이며, `permitExpiresAt`의 TTL은 기본 2초·최대 5초 상한으로 제한된다(호출 시점 + permitTtl과 유효 기한 중 빠른 시각).
       required:
         - taskId
         - agentId
@@ -305,7 +308,9 @@ components:
         featureKey: { type: string }
         deadline: { $ref: '#/components/schemas/Instant' }
         activeUntil: { $ref: '#/components/schemas/Instant' }
-        permitExpiresAt: { $ref: '#/components/schemas/Instant' }
+        permitExpiresAt:
+          $ref: '#/components/schemas/Instant'
+          description: '단기 허가 만료 시각(기본 TTL 2초, 최대 상한 5초; deadline·activeUntil 초과 불가)'
         agentVersion: { type: integer, minimum: 1 }
         agentKillSwitchGeneration: { type: integer, minimum: 0 }
         globalKillSwitchGeneration: { type: integer, minimum: 0 }

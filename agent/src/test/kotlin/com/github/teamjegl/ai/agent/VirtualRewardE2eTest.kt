@@ -62,6 +62,7 @@ class VirtualRewardE2eTest
         private val releaser = ids.next()
         private val start = Instant.parse("2026-12-14T00:00:00Z")
         private val gatewayCalls = AtomicInteger(0)
+        private val migratorDb = AgentTestProperties.migratorJdbc()
         private lateinit var mockGateway: HttpServer
         private lateinit var gatewayClient: GatewayInferenceClient
 
@@ -89,7 +90,7 @@ class VirtualRewardE2eTest
         fun setup() {
             clock.now = start.plusSeconds(10)
             gatewayCalls.set(0)
-            db
+            migratorDb
                 .sql(
                     """
                     CREATE TABLE IF NOT EXISTS e2e_virtual_reward_ledger (
@@ -107,7 +108,8 @@ class VirtualRewardE2eTest
                     )
                     """.trimIndent(),
                 ).update()
-            db.sql("DELETE FROM e2e_virtual_reward_ledger").update()
+            migratorDb.sql("GRANT SELECT, INSERT ON e2e_virtual_reward_ledger TO ai_agent_app").update()
+            migratorDb.sql("DELETE FROM e2e_virtual_reward_ledger").update()
 
             mockGateway =
                 HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
@@ -336,7 +338,13 @@ class VirtualRewardE2eTest
                 )
             assertThat(result).isInstanceOf(InferenceResult.Completed::class.java)
             val completed = result as InferenceResult.Completed
-            assertThat(completed.body["cost"]["amountMinor"].asLong()).isZero()
+            val costNode = completed.body.get("cost")
+            assertThat(costNode).isNotNull()
+            assertThat(costNode.isObject).isTrue()
+            val amountMinorNode = costNode.get("amountMinor")
+            assertThat(amountMinorNode).isNotNull()
+            assertThat(amountMinorNode.isIntegralNumber).isTrue()
+            assertThat(amountMinorNode.longValue()).isZero()
 
             // Authoritative pre-effect permit recheck before recording the virtual grant.
             val permit = tasks.permit(taskId, FEATURE_KEY)

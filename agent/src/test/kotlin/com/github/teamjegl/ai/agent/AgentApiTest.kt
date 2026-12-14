@@ -185,13 +185,13 @@ class AgentApiTest
             assertThat(body["featureKey"].asString()).isEqualTo("ai-agent.action")
             assertThat(body["deadline"].asString()).isEqualTo(activeUntil.toString())
             assertThat(body["activeUntil"].asString()).isEqualTo(activeUntil.toString())
-            assertThat(body["permitExpiresAt"].asString()).isEqualTo(clock.now.plusSeconds(10).toString())
+            assertThat(body["permitExpiresAt"].asString()).isEqualTo(clock.now.plusSeconds(2).toString())
             assertThat(body["agentVersion"].asLong()).isEqualTo(1)
             assertThat(body["agentKillSwitchGeneration"].asLong()).isEqualTo(0)
             assertThat(body["globalKillSwitchGeneration"].asLong()).isEqualTo(expectedGlobalGen)
 
-            // When only 5s remain before activeUntil, permitExpiresAt is capped at activeUntil.
-            clock.now = activeUntil.minusSeconds(5)
+            // When only 1s remains before activeUntil, permitExpiresAt is capped at activeUntil.
+            clock.now = activeUntil.minusSeconds(1)
             val nearExpiry = json(permit(task.id, "ai-agent.action"))
             assertThat(nearExpiry["permitExpiresAt"].asString()).isEqualTo(activeUntil.toString())
             assertThat(nearExpiry["deadline"].asString()).isEqualTo(activeUntil.toString())
