@@ -146,6 +146,61 @@ class AgentTaskContextClientTest {
         }
     }
 
+    private fun permitBody(
+        deadline: String,
+        activeUntil: String,
+        permitExpiresAt: String,
+    ) = """
+        {
+          "taskId": "$task",
+          "agentId": "$agent",
+          "featureKey": "ai-agent.action",
+          "deadline": "$deadline",
+          "activeUntil": "$activeUntil",
+          "permitExpiresAt": "$permitExpiresAt",
+          "agentVersion": 7,
+          "agentKillSwitchGeneration": 2,
+          "globalKillSwitchGeneration": 5
+        }
+        """.trimIndent()
+
+    @Test
+    fun `permitExpiresAt after deadline or activeUntil fails closed`() {
+        val outOfBounds =
+            listOf(
+                Triple("2026-12-14T00:05:00Z", "2026-12-14T01:00:00Z", "2026-12-14T00:05:01Z"),
+                Triple("2026-12-14T01:00:00Z", "2026-12-14T00:05:00Z", "2026-12-14T00:05:01Z"),
+                Triple("2026-12-14T00:05:00Z", "2026-12-14T00:10:00Z", "2026-12-14T00:10:01Z"),
+            )
+        outOfBounds.forEach { (deadline, activeUntil, permitExpiresAt) ->
+            body = permitBody(deadline = deadline, activeUntil = activeUntil, permitExpiresAt = permitExpiresAt)
+            assertThat(client().resolve(caller, task, "ai-agent.action"))
+                .describedAs("deadline=%s activeUntil=%s permitExpiresAt=%s", deadline, activeUntil, permitExpiresAt)
+                .isEqualTo(TaskDecision.Unavailable)
+        }
+    }
+
+    @Test
+    fun `permitExpiresAt equal to deadline or activeUntil is allowed when within both bounds`() {
+        val boundaryCases =
+            listOf(
+                Triple("2026-12-14T00:05:00Z", "2026-12-14T01:00:00Z", "2026-12-14T00:05:00Z"),
+                Triple("2026-12-14T00:05:00Z", "2026-12-14T00:05:00Z", "2026-12-14T00:05:00Z"),
+                Triple("2026-12-14T01:00:00Z", "2026-12-14T00:05:00Z", "2026-12-14T00:05:00Z"),
+            )
+        boundaryCases.forEach { (deadline, activeUntil, permitExpiresAt) ->
+            body = permitBody(deadline = deadline, activeUntil = activeUntil, permitExpiresAt = permitExpiresAt)
+            val decision = client().resolve(caller, task, "ai-agent.action")
+            assertThat(decision)
+                .describedAs("deadline=%s activeUntil=%s permitExpiresAt=%s", deadline, activeUntil, permitExpiresAt)
+                .isInstanceOf(TaskDecision.Allowed::class.java)
+            val context = (decision as TaskDecision.Allowed).context
+            assertThat(context.deadline).isEqualTo(Instant.parse(deadline))
+            assertThat(context.activeUntil).isEqualTo(Instant.parse(activeUntil))
+            assertThat(context.permitExpiresAt).isEqualTo(Instant.parse(permitExpiresAt))
+        }
+    }
+
     @Test
     fun `a permit for another task or feature is not trusted`() {
         val fence =
