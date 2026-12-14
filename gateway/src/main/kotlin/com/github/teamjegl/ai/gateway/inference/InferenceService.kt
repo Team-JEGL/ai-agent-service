@@ -332,6 +332,7 @@ class InferenceService(
             val invoked = state.get() == CallState.RUNNING
             CallResult.Outcome(ProviderOutcome.Unavailable(invoked = invoked))
         } catch (interrupted: InterruptedException) {
+            state.compareAndSet(CallState.QUEUED, CallState.CANCELLED_BEFORE_START)
             future.cancel(true)
             Thread.currentThread().interrupt()
             throw interrupted
