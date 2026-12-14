@@ -77,6 +77,7 @@ class AgentTaskContextClient(
         val deadline = requiredInstant(body, "deadline") ?: return TaskDecision.Unavailable
         val activeUntil = requiredInstant(body, "activeUntil") ?: return TaskDecision.Unavailable
         val permitExpiresAt = requiredInstant(body, "permitExpiresAt") ?: return TaskDecision.Unavailable
+        if (permitExpiresAt.isAfter(deadline) || permitExpiresAt.isAfter(activeUntil)) return TaskDecision.Unavailable
         val agentVersion = requiredLong(body, "agentVersion", min = MIN_AGENT_VERSION) ?: return TaskDecision.Unavailable
         val agentKillSwitchGeneration =
             requiredLong(body, "agentKillSwitchGeneration", min = MIN_GENERATION) ?: return TaskDecision.Unavailable

@@ -27,12 +27,13 @@ data class AgentProperties(
         val permitTtl: Duration = Duration.ofSeconds(2),
     ) {
         init {
-            require(permitTtl > Duration.ZERO && permitTtl <= MAX_PERMIT_TTL) {
+            require(permitTtl >= MIN_PERMIT_TTL && permitTtl <= MAX_PERMIT_TTL) {
                 "permitTtl must be between 1ms and $MAX_PERMIT_TTL"
             }
         }
 
         companion object {
+            val MIN_PERMIT_TTL: Duration = Duration.ofMillis(1)
             val MAX_PERMIT_TTL: Duration = Duration.ofSeconds(5)
         }
     }
