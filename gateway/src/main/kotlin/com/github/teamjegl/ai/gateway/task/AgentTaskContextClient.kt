@@ -74,25 +74,25 @@ class AgentTaskContextClient(
         val sameTask = text(body, "taskId") == taskId.toString()
         val sameFeature = text(body, "featureKey") == featureKey
         if (agentId == null || !sameTask || !sameFeature) return TaskDecision.Unavailable
-        val deadline = optionalInstant(body, "deadline") as? Parsed.Ok ?: return TaskDecision.Unavailable
-        val activeUntil = optionalInstant(body, "activeUntil") as? Parsed.Ok ?: return TaskDecision.Unavailable
-        val permitExpiresAt = optionalInstant(body, "permitExpiresAt") as? Parsed.Ok ?: return TaskDecision.Unavailable
-        val agentVersion = optionalLong(body, "agentVersion") as? Parsed.Ok ?: return TaskDecision.Unavailable
+        val deadline = requiredInstant(body, "deadline") ?: return TaskDecision.Unavailable
+        val activeUntil = requiredInstant(body, "activeUntil") ?: return TaskDecision.Unavailable
+        val permitExpiresAt = requiredInstant(body, "permitExpiresAt") ?: return TaskDecision.Unavailable
+        val agentVersion = requiredLong(body, "agentVersion", min = MIN_AGENT_VERSION) ?: return TaskDecision.Unavailable
         val agentKillSwitchGeneration =
-            optionalLong(body, "agentKillSwitchGeneration") as? Parsed.Ok ?: return TaskDecision.Unavailable
+            requiredLong(body, "agentKillSwitchGeneration", min = MIN_GENERATION) ?: return TaskDecision.Unavailable
         val globalKillSwitchGeneration =
-            optionalLong(body, "globalKillSwitchGeneration") as? Parsed.Ok ?: return TaskDecision.Unavailable
+            requiredLong(body, "globalKillSwitchGeneration", min = MIN_GENERATION) ?: return TaskDecision.Unavailable
         return TaskDecision.Allowed(
             TaskContext(
                 taskId = taskId,
                 agentId = agentId,
                 featureKey = featureKey,
-                deadline = deadline.value,
-                activeUntil = activeUntil.value,
-                permitExpiresAt = permitExpiresAt.value,
-                agentVersion = agentVersion.value,
-                agentKillSwitchGeneration = agentKillSwitchGeneration.value,
-                globalKillSwitchGeneration = globalKillSwitchGeneration.value,
+                deadline = deadline,
+                activeUntil = activeUntil,
+                permitExpiresAt = permitExpiresAt,
+                agentVersion = agentVersion,
+                agentKillSwitchGeneration = agentKillSwitchGeneration,
+                globalKillSwitchGeneration = globalKillSwitchGeneration,
             ),
         )
     }
@@ -102,39 +102,26 @@ class AgentTaskContextClient(
         field: String,
     ): String? = body.get(field)?.takeIf { it.isString }?.asString()
 
-    private fun optionalInstant(
+    private fun requiredInstant(
         body: JsonNode,
         field: String,
-    ): Parsed<Instant> {
-        val node = body.get(field)
-        return when {
-            node == null || node.isNull -> Parsed.Ok(null)
-            !node.isString -> Parsed.Invalid
-            else -> runCatching { Instant.parse(node.asString()) }.fold({ Parsed.Ok(it) }, { Parsed.Invalid })
-        }
+    ): Instant? {
+        val node = body.get(field)?.takeIf { it.isString } ?: return null
+        return runCatching { Instant.parse(node.asString()) }.getOrNull()
     }
 
-    private fun optionalLong(
+    private fun requiredLong(
         body: JsonNode,
         field: String,
-    ): Parsed<Long> {
-        val node = body.get(field)
-        return when {
-            node == null || node.isNull -> Parsed.Ok(null)
-            node.isIntegralNumber && node.canConvertToLong() -> Parsed.Ok(node.longValue())
-            else -> Parsed.Invalid
-        }
-    }
-
-    private sealed interface Parsed<out T> {
-        data class Ok<T>(
-            val value: T?,
-        ) : Parsed<T>
-
-        data object Invalid : Parsed<Nothing>
+        min: Long,
+    ): Long? {
+        val node = body.get(field)?.takeIf { it.isIntegralNumber && it.canConvertToLong() } ?: return null
+        return node.longValue().takeIf { it >= min }
     }
 
     companion object {
         const val AGENT_AUDIENCE = "ai-agent-service"
+        private const val MIN_AGENT_VERSION = 1L
+        private const val MIN_GENERATION = 0L
     }
 }

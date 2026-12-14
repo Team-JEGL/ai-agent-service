@@ -15,6 +15,7 @@ import org.assertj.core.api.Assertions.assertThatIllegalArgumentException
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
 import java.net.InetSocketAddress
+import java.time.Duration
 import java.time.Instant
 
 class AgentTaskContextClientTest {
@@ -89,31 +90,55 @@ class AgentTaskContextClientTest {
     }
 
     @Test
-    fun `optional permit fields default to null and malformed fields fail closed`() {
-        body = """{"taskId":"$task","agentId":"$agent","featureKey":"ai-agent.action","deadline":null}"""
-        val minimal = (client().resolve(caller, task, "ai-agent.action") as TaskDecision.Allowed).context
-        assertThat(minimal.deadline).isNull()
-        assertThat(minimal.activeUntil).isNull()
-        assertThat(minimal.permitExpiresAt).isNull()
-        assertThat(minimal.agentVersion).isNull()
-        assertThat(minimal.agentKillSwitchGeneration).isNull()
-        assertThat(minimal.globalKillSwitchGeneration).isNull()
-
-        val malformedBodies =
-            listOf(
-                """{"taskId":"$task","agentId":"$agent","featureKey":"ai-agent.action","deadline":"not-an-instant"}""",
-                """{"taskId":"$task","agentId":"$agent","featureKey":"ai-agent.action","deadline":123}""",
-                """{"taskId":"$task","agentId":"$agent","featureKey":"ai-agent.action","activeUntil":"bad"}""",
-                """{"taskId":"$task","agentId":"$agent","featureKey":"ai-agent.action","activeUntil":123}""",
-                """{"taskId":"$task","agentId":"$agent","featureKey":"ai-agent.action","permitExpiresAt":"bad"}""",
-                """{"taskId":"$task","agentId":"$agent","featureKey":"ai-agent.action","agentVersion":"3"}""",
-                """{"taskId":"$task","agentId":"$agent","featureKey":"ai-agent.action","agentVersion":1.5}""",
-                """{"taskId":"$task","agentId":"$agent","featureKey":"ai-agent.action","agentVersion":true}""",
-                """{"taskId":"$task","agentId":"$agent","featureKey":"ai-agent.action","agentKillSwitchGeneration":"x"}""",
-                """{"taskId":"$task","agentId":"$agent","featureKey":"ai-agent.action","globalKillSwitchGeneration":2.5}""",
-                """[]""",
+    fun `missing, null, or malformed permit fence fields fail closed`() {
+        val valid =
+            mapOf(
+                "taskId" to "\"$task\"",
+                "agentId" to "\"$agent\"",
+                "featureKey" to "\"ai-agent.action\"",
+                "deadline" to "\"2026-12-14T00:05:00Z\"",
+                "activeUntil" to "\"2026-12-14T01:00:00Z\"",
+                "permitExpiresAt" to "\"2026-12-14T00:00:20Z\"",
+                "agentVersion" to "7",
+                "agentKillSwitchGeneration" to "2",
+                "globalKillSwitchGeneration" to "5",
             )
-        malformedBodies.forEach { bad ->
+
+        fun json(entries: Map<String, String>) = entries.entries.joinToString(",", "{", "}") { (k, v) -> "\"$k\":$v" }
+
+        val requiredFields =
+            listOf(
+                "deadline",
+                "activeUntil",
+                "permitExpiresAt",
+                "agentVersion",
+                "agentKillSwitchGeneration",
+                "globalKillSwitchGeneration",
+            )
+        val invalidBodies =
+            buildList {
+                requiredFields.forEach { field ->
+                    add(json(valid - field))
+                    add(json(valid + (field to "null")))
+                }
+                add(json(valid + ("deadline" to "\"not-an-instant\"")))
+                add(json(valid + ("deadline" to "123")))
+                add(json(valid + ("activeUntil" to "\"bad\"")))
+                add(json(valid + ("activeUntil" to "123")))
+                add(json(valid + ("permitExpiresAt" to "\"bad\"")))
+                add(json(valid + ("permitExpiresAt" to "123")))
+                add(json(valid + ("agentVersion" to "\"3\"")))
+                add(json(valid + ("agentVersion" to "1.5")))
+                add(json(valid + ("agentVersion" to "true")))
+                add(json(valid + ("agentVersion" to "0")))
+                add(json(valid + ("agentVersion" to "-1")))
+                add(json(valid + ("agentKillSwitchGeneration" to "\"x\"")))
+                add(json(valid + ("agentKillSwitchGeneration" to "-1")))
+                add(json(valid + ("globalKillSwitchGeneration" to "2.5")))
+                add(json(valid + ("globalKillSwitchGeneration" to "-1")))
+                add("[]")
+            }
+        invalidBodies.forEach { bad ->
             body = bad
             assertThat(client().resolve(caller, task, "ai-agent.action"))
                 .describedAs("body=%s", bad)
@@ -123,10 +148,32 @@ class AgentTaskContextClientTest {
 
     @Test
     fun `a permit for another task or feature is not trusted`() {
-        body = """{"taskId":"${ids.next()}","agentId":"$agent","featureKey":"ai-agent.action","deadline":null}"""
+        val fence =
+            """
+            "deadline":"2026-12-14T00:05:00Z",
+            "activeUntil":"2026-12-14T01:00:00Z",
+            "permitExpiresAt":"2026-12-14T00:00:20Z",
+            "agentVersion":1,
+            "agentKillSwitchGeneration":0,
+            "globalKillSwitchGeneration":0
+            """.trimIndent().replace("\n", "")
+        body = """{"taskId":"${ids.next()}","agentId":"$agent","featureKey":"ai-agent.action",$fence}"""
         assertThat(client().resolve(caller, task, "ai-agent.action")).isEqualTo(TaskDecision.Unavailable)
-        body = """{"taskId":"$task","agentId":"$agent","featureKey":"other","deadline":null}"""
+        body = """{"taskId":"$task","agentId":"$agent","featureKey":"other",$fence}"""
         assertThat(client().resolve(caller, task, "ai-agent.action")).isEqualTo(TaskDecision.Unavailable)
+    }
+
+    @Test
+    fun `maxPermitTtl enforces a positive ceiling of at most 5 seconds`() {
+        assertThat(GatewayProperties.Inference().maxPermitTtl).isEqualTo(Duration.ofSeconds(5))
+        assertThat(GatewayProperties.Inference(maxPermitTtl = Duration.ofSeconds(2)).maxPermitTtl)
+            .isEqualTo(Duration.ofSeconds(2))
+        assertThatIllegalArgumentException().isThrownBy {
+            GatewayProperties.Inference(maxPermitTtl = Duration.ZERO)
+        }
+        assertThatIllegalArgumentException().isThrownBy {
+            GatewayProperties.Inference(maxPermitTtl = Duration.ofSeconds(6))
+        }
     }
 
     @Test

@@ -96,10 +96,14 @@ BEGIN
 END
 $$;
 
+GRANT SELECT, INSERT, UPDATE, DELETE ON inference_idempotency, inference_slot, inference_rate_window TO ai_gateway_app;
+GRANT SELECT, INSERT ON inference_attempt TO ai_gateway_app;
+
 REVOKE ALL ON inference_audit FROM PUBLIC;
 GRANT SELECT, INSERT ON inference_audit TO ai_gateway_app;
+REVOKE UPDATE, DELETE, TRUNCATE ON inference_audit FROM ai_gateway_app;
 GRANT SELECT, DELETE ON inference_audit TO ai_gateway_audit_purger;
-REVOKE UPDATE, TRUNCATE ON inference_audit FROM ai_gateway_audit_purger;
+REVOKE INSERT, UPDATE, TRUNCATE ON inference_audit FROM ai_gateway_audit_purger;
 
 CREATE FUNCTION inference_audit_append_only() RETURNS trigger AS $$
 BEGIN

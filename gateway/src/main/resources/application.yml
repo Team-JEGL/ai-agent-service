@@ -10,6 +10,8 @@ spring:
     password: ${AI_GATEWAY_DB_PASSWORD}
   flyway:
     locations: classpath:db/gateway
+    user: ${AI_GATEWAY_MIGRATION_DB_USER}
+    password: ${AI_GATEWAY_MIGRATION_DB_PASSWORD}
   mvc:
     formcontent:
       filter:

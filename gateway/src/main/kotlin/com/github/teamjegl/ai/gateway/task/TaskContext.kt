@@ -9,12 +9,12 @@ data class TaskContext(
     val taskId: UUID,
     val agentId: UUID,
     val featureKey: String,
-    val deadline: Instant?,
-    val activeUntil: Instant? = null,
-    val permitExpiresAt: Instant? = null,
-    val agentVersion: Long? = null,
-    val agentKillSwitchGeneration: Long? = null,
-    val globalKillSwitchGeneration: Long? = null,
+    val deadline: Instant,
+    val activeUntil: Instant,
+    val permitExpiresAt: Instant,
+    val agentVersion: Long,
+    val agentKillSwitchGeneration: Long,
+    val globalKillSwitchGeneration: Long,
 )
 
 sealed interface TaskDecision {
