@@ -16,6 +16,7 @@ data class Agent(
     val activeUntil: Instant,
     val killSwitchEngaged: Boolean,
     val killSwitchReason: String?,
+    val killSwitchGeneration: Long = 0,
     val version: Long,
     val createdAt: Instant,
     val updatedAt: Instant,
@@ -36,5 +37,11 @@ class AgentProblem(
         fun ended() = AgentProblem(409, "AI_AGENT_PERIOD_ENDED")
 
         fun staleConfig() = AgentProblem(409, "AI_AGENT_CONFIG_VERSION_STALE")
+
+        fun killSwitchNotEngaged() = AgentProblem(409, "KILL_SWITCH_NOT_ENGAGED")
+
+        fun selfApprovalForbidden() = AgentProblem(403, "KILL_SWITCH_SELF_APPROVAL_FORBIDDEN")
+
+        fun approvalInvalid() = AgentProblem(409, "KILL_SWITCH_APPROVAL_INVALID")
     }
 }

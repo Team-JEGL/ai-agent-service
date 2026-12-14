@@ -5,6 +5,7 @@ import com.github.teamjegl.ai.agent.lifecycle.Agent
 import com.github.teamjegl.ai.agent.lifecycle.AgentProblem
 import com.github.teamjegl.ai.agent.lifecycle.AgentStatus
 import com.github.teamjegl.ai.agent.lifecycle.AgentStore
+import com.github.teamjegl.ai.agent.lifecycle.KillSwitch
 import com.github.teamjegl.ai.shared.ProblemException
 import com.github.teamjegl.common.core.UuidV7Generator
 import org.springframework.jdbc.core.simple.JdbcClient
@@ -20,6 +21,19 @@ data class Task(
     val featureKey: String,
     val createdAt: Instant,
     val deadline: Instant,
+)
+
+/** Authoritative execution permit returned to the Gateway for pre-execution fence verification. */
+data class InferencePermit(
+    val taskId: UUID,
+    val agentId: UUID,
+    val featureKey: String,
+    val deadline: Instant,
+    val activeUntil: Instant,
+    val permitExpiresAt: Instant,
+    val agentVersion: Long,
+    val agentKillSwitchGeneration: Long,
+    val globalKillSwitchGeneration: Long,
 )
 
 /**
@@ -42,7 +56,7 @@ class TaskService(
     ): Task {
         val now = clock.instant()
         val agent = agents.find(agentId) ?: throw AgentProblem.notFound()
-        if (!mayRun(agent, now)) throw notPermitted()
+        if (!mayRun(agent, agents.globalKillSwitch(), now)) throw notPermitted()
         val task = Task(ids.next(), agentId, featureKey, now, now + properties.task.ttl)
         jdbc
             .sql(
@@ -66,19 +80,34 @@ class TaskService(
     fun permit(
         taskId: UUID,
         featureKey: String,
-    ): Task {
+    ): InferencePermit {
         val now = clock.instant()
         val task = find(taskId) ?: throw AgentProblem.notFound()
         val agent = agents.find(task.agentId) ?: throw AgentProblem.notFound()
-        if (task.featureKey != featureKey || !now.isBefore(task.deadline) || !mayRun(agent, now)) throw notPermitted()
-        return task
+        val globalSwitch = agents.globalKillSwitch()
+        if (task.featureKey != featureKey || !now.isBefore(task.deadline) || !mayRun(agent, globalSwitch, now)) {
+            throw notPermitted()
+        }
+        val effectiveDeadline = minOf(task.deadline, agent.activeUntil)
+        val permitExpiresAt = minOf(now + properties.task.permitTtl, effectiveDeadline)
+        return InferencePermit(
+            taskId = task.id,
+            agentId = task.agentId,
+            featureKey = task.featureKey,
+            deadline = effectiveDeadline,
+            activeUntil = agent.activeUntil,
+            permitExpiresAt = permitExpiresAt,
+            agentVersion = agent.version,
+            agentKillSwitchGeneration = agent.killSwitchGeneration,
+            globalKillSwitchGeneration = globalSwitch.generation,
+        )
     }
 
     private fun mayRun(
         agent: Agent,
+        globalSwitch: KillSwitch,
         now: Instant,
-    ) = agent.status == AgentStatus.ACTIVE && agent.inPeriod(now) && !agent.killSwitchEngaged &&
-        !agents.globalKillSwitch().engaged
+    ) = agent.status == AgentStatus.ACTIVE && agent.inPeriod(now) && !agent.killSwitchEngaged && !globalSwitch.engaged
 
     private fun find(id: UUID): Task? =
         jdbc

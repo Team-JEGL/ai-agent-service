@@ -39,10 +39,19 @@ ai:
       # Placeholders until the SAS registration contract.
       audience: ai-agent-service
       admin-scope: ai.agent:admin
+      kill-switch-approve-scope: ai.kill-switch:approve
+      kill-switch-release-scope: ai.kill-switch:release
       permit-scope: ai.task:read
       permit-callers: ai-gateway
     task:
       ttl: 5m
+      permit-ttl: 10s
+    audit:
+      retention: 90d
+      purge:
+        url: ${AI_AGENT_AUDIT_PURGE_DB_URL:}
+        username: ${AI_AGENT_AUDIT_PURGE_DB_USER:}
+        password: ${AI_AGENT_AUDIT_PURGE_DB_PASSWORD:}
     gateway:
       base-url: ${AI_GATEWAY_BASE_URL:http://localhost:8080}
       max-retries: 2

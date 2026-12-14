@@ -7,10 +7,11 @@ import java.time.Instant
 import java.time.ZoneOffset
 import java.util.UUID
 
-/** Global Kill Switch state. */
+/** Global or agent Kill Switch state. */
 data class KillSwitch(
     val engaged: Boolean,
-    val reason: String?,
+    val reasonCode: String?,
+    val generation: Long,
     val changedBy: UUID?,
     val changedAt: Instant?,
 )
@@ -91,35 +92,42 @@ class AgentStore(
             .sql(
                 """
                 UPDATE ai_agent SET kill_switch_engaged = :engaged, kill_switch_reason = :reason,
-                    kill_switch_changed_by = :by, kill_switch_changed_at = :at, updated_at = :at
+                    kill_switch_generation = :generation, kill_switch_changed_by = :by,
+                    kill_switch_changed_at = :at, updated_at = :at
                 WHERE id = :id
                 """.trimIndent(),
             ).param("id", id)
             .switch(switch)
             .update() == 1
 
-    fun globalKillSwitch(): KillSwitch =
+    fun globalKillSwitch(lock: Boolean = false): KillSwitch =
         jdbc
-            .sql("SELECT engaged, reason, changed_by, changed_at FROM ai_kill_switch")
+            .sql("SELECT engaged, reason, generation, changed_by, changed_at FROM ai_kill_switch" + if (lock) " FOR UPDATE" else "")
             .query { row, _ ->
                 KillSwitch(
-                    row.getBoolean("engaged"),
-                    row.getString("reason"),
-                    row.getObject("changed_by", UUID::class.java),
-                    row.getTimestamp("changed_at")?.toInstant(),
+                    engaged = row.getBoolean("engaged"),
+                    reasonCode = row.getString("reason"),
+                    generation = row.getLong("generation"),
+                    changedBy = row.getObject("changed_by", UUID::class.java),
+                    changedAt = row.getTimestamp("changed_at")?.toInstant(),
                 )
             }.single()
 
     fun setGlobalKillSwitch(switch: KillSwitch) {
         jdbc
-            .sql("UPDATE ai_kill_switch SET engaged = :engaged, reason = :reason, changed_by = :by, changed_at = :at")
-            .switch(switch)
+            .sql(
+                """
+                UPDATE ai_kill_switch SET engaged = :engaged, reason = :reason,
+                    generation = :generation, changed_by = :by, changed_at = :at
+                """.trimIndent(),
+            ).switch(switch)
             .update()
     }
 
     private fun JdbcClient.StatementSpec.switch(switch: KillSwitch) =
         param("engaged", switch.engaged)
-            .param("reason", switch.reason)
+            .param("reason", switch.reasonCode)
+            .param("generation", switch.generation)
             .param("by", switch.changedBy)
             .param("at", switch.changedAt?.utc())
 
@@ -133,6 +141,7 @@ class AgentStore(
             activeUntil = getTimestamp("active_until").toInstant(),
             killSwitchEngaged = getBoolean("kill_switch_engaged"),
             killSwitchReason = getString("kill_switch_reason"),
+            killSwitchGeneration = getLong("kill_switch_generation"),
             version = getLong("version"),
             createdAt = getTimestamp("created_at").toInstant(),
             updatedAt = getTimestamp("updated_at").toInstant(),
