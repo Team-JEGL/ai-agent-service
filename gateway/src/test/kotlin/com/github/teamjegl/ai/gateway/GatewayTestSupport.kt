@@ -30,15 +30,16 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 object GatewayTestProperties {
-    const val PURGE_TEST_USER = "ai_gateway_purge_test"
-    const val PURGE_TEST_PASSWORD = "purge-test-password"
+    val accounts by lazy { TestDatabase.provisionServiceAccounts("ai_gateway") }
 
     fun register(registry: DynamicPropertyRegistry) {
-        registry.add("spring.datasource.url", TestDatabase::url)
-        registry.add("spring.datasource.username", TestDatabase::user)
-        registry.add("spring.datasource.password", TestDatabase::password)
-        registry.add("ai.gateway.audit.purge.username") { PURGE_TEST_USER }
-        registry.add("ai.gateway.audit.purge.password") { PURGE_TEST_PASSWORD }
+        registry.add("spring.datasource.url") { accounts.url }
+        registry.add("spring.datasource.username") { accounts.appUser }
+        registry.add("spring.datasource.password") { accounts.appPassword }
+        registry.add("spring.flyway.user") { accounts.migratorUser }
+        registry.add("spring.flyway.password") { accounts.migratorPassword }
+        registry.add("ai.gateway.audit.purge.username") { accounts.purgerUser }
+        registry.add("ai.gateway.audit.purge.password") { accounts.purgerPassword }
         registry.add("ai.gateway.security.issuer", TestIssuer::issuer)
         registry.add("ai.gateway.security.jwk-set-uri", TestIssuer::jwks)
         registry.add("ai.gateway.limits.per-agent-per-minute") { 3 }
@@ -58,7 +59,21 @@ class TestTasks : TaskContextResolver {
         featureKey: String = "ai-agent.action",
         deadline: Duration? = null,
     ) {
-        decisions[taskId] = { now -> TaskDecision.Allowed(TaskContext(taskId, agentId, featureKey, deadline?.let(now::plus))) }
+        decisions[taskId] = { now ->
+            TaskDecision.Allowed(
+                TaskContext(
+                    taskId = taskId,
+                    agentId = agentId,
+                    featureKey = featureKey,
+                    deadline = (deadline ?: Duration.ofSeconds(300)).let(now::plus),
+                    activeUntil = now.plusSeconds(600),
+                    permitExpiresAt = now.plusSeconds(2),
+                    agentVersion = 1L,
+                    agentKillSwitchGeneration = 0L,
+                    globalKillSwitchGeneration = 0L,
+                ),
+            )
+        }
     }
 
     fun sequence(
@@ -84,11 +99,13 @@ class ControllableExecutor : AbstractExecutorService() {
     private val delegate = Executors.newVirtualThreadPerTaskExecutor()
 
     val holdBeforeRun = AtomicReference<CountDownLatch?>()
+    val submitted = AtomicReference<CountDownLatch?>()
 
     @Volatile var rejectNext = false
 
     fun reset() {
         holdBeforeRun.set(null)
+        submitted.set(null)
         rejectNext = false
     }
 
@@ -101,7 +118,9 @@ class ControllableExecutor : AbstractExecutorService() {
         if (hold == null) {
             delegate.execute(command)
         } else {
+            val notify = submitted.get()
             delegate.execute {
+                notify?.countDown()
                 try {
                     hold.await()
                 } catch (_: InterruptedException) {

@@ -1,13 +1,19 @@
 package com.github.teamjegl.ai.gateway
 
 import com.github.teamjegl.ai.gateway.audit.InferenceAudit
+import com.github.teamjegl.ai.gateway.inference.InferenceRequest
+import com.github.teamjegl.ai.gateway.inference.InferenceService
 import com.github.teamjegl.ai.gateway.inference.Maintenance
+import com.github.teamjegl.ai.gateway.inference.RequestMeta
 import com.github.teamjegl.ai.gateway.provider.ProviderOutcome
 import com.github.teamjegl.ai.gateway.task.TaskContext
 import com.github.teamjegl.ai.gateway.task.TaskDecision
+import com.github.teamjegl.ai.shared.Caller
+import com.github.teamjegl.ai.shared.ProblemException
 import com.github.teamjegl.ai.shared.TestClock
 import com.github.teamjegl.ai.shared.TestDatabase
 import com.github.teamjegl.ai.shared.TestIssuer
+import com.github.teamjegl.ai.shared.TokenKind
 import com.github.teamjegl.common.core.UuidV7Generator
 import com.networknt.schema.SchemaRegistry
 import com.networknt.schema.SpecificationVersion
@@ -40,6 +46,8 @@ import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @Import(GatewayTestBeans::class)
@@ -55,8 +63,12 @@ class InferenceApiTest
         private val audit: InferenceAudit,
         private val maintenance: Maintenance,
         private val executor: ControllableExecutor,
+        private val inferenceService: InferenceService,
         @LocalServerPort private val port: Int,
     ) {
+        private val accounts = GatewayTestProperties.accounts
+        private val ownerDb =
+            JdbcClient.create(DriverManagerDataSource(accounts.url, accounts.migratorUser, accounts.migratorPassword))
         private val ids = UuidV7Generator()
         private val http = HttpClient.newHttpClient()
         private val serviceToken = TestIssuer.service("ai-agent-service", "ai.inference:invoke", "ai-gateway")
@@ -335,7 +347,7 @@ class InferenceApiTest
 
         @Test
         fun `audit table enforces role separation, 90-day delete boundary and blocks truncate`() {
-            provisionAuditTestRoles()
+            assertThat(db.sql("SELECT current_user").query(String::class.java).single()).isEqualTo(accounts.appUser)
             val dbNow =
                 db
                     .sql("SELECT CURRENT_TIMESTAMP")
@@ -356,7 +368,7 @@ class InferenceApiTest
             assertUnconfiguredPurgeFailsClosed(expiredTask)
             assertAppRoleAuditPermissions(dbNow, expiredId)
             assertOwnerRoleAuditPermissions(expiredId)
-            assertPurgerRoleAuditPermissions(recentId, expiredId, recentTask, expiredTask)
+            assertPurgerRoleAuditPermissions(dbNow, recentId, expiredId, recentTask, expiredTask)
         }
 
         @Test
@@ -537,6 +549,205 @@ class InferenceApiTest
         }
 
         @Test
+        fun `queued worker rejects call when permit expires while waiting in queue`() {
+            val agent = ids.next()
+            val taskId = task(agent)
+            val key = ids.next()
+            val hold = CountDownLatch(1)
+            val submitted = CountDownLatch(1)
+            executor.holdBeforeRun.set(hold)
+            executor.submitted.set(submitted)
+
+            val responseFuture = CompletableFuture.supplyAsync { call(body(taskId), key) }
+            try {
+                assertThat(submitted.await(5, TimeUnit.SECONDS)).isTrue()
+                clock.advance(Duration.ofSeconds(3))
+            } finally {
+                executor.holdBeforeRun.set(null)
+                executor.submitted.set(null)
+                hold.countDown()
+            }
+
+            val rejected = responseFuture.get(5, TimeUnit.SECONDS)
+            assertProblem(rejected, 403, "AUTH_FORBIDDEN")
+            assertThat(provider.calls.get()).isZero()
+            assertThat(idempotencyRow(key)).isNull()
+            assertThat(auditRows(taskId).single())
+                .containsEntry("outcome", "POLICY_REJECTED")
+                .containsEntry("reason_code", "PERMIT_EXPIRED")
+            repeat(3) { assertThat(call(body(task(agent))).statusCode()).isEqualTo(200) }
+        }
+
+        @Test
+        fun `queued worker rejects call when kill switch generation bumps while waiting in queue`() {
+            val agent = ids.next()
+            val taskId = ids.next()
+            val key = ids.next()
+            tasks.decisions[taskId] = { now -> permitContext(taskId, agent, now) }
+            val hold = CountDownLatch(1)
+            val submitted = CountDownLatch(1)
+            executor.holdBeforeRun.set(hold)
+            executor.submitted.set(submitted)
+
+            val responseFuture = CompletableFuture.supplyAsync { call(body(taskId), key) }
+            try {
+                assertThat(submitted.await(5, TimeUnit.SECONDS)).isTrue()
+                tasks.decisions[taskId] = { now -> permitContext(taskId, agent, now, globalKillSwitchGeneration = 1L) }
+            } finally {
+                executor.holdBeforeRun.set(null)
+                executor.submitted.set(null)
+                hold.countDown()
+            }
+
+            val rejected = responseFuture.get(5, TimeUnit.SECONDS)
+            assertProblem(rejected, 403, "AUTH_FORBIDDEN")
+            assertThat(provider.calls.get()).isZero()
+            assertThat(idempotencyRow(key)).isNull()
+            assertThat(auditRows(taskId).single())
+                .containsEntry("outcome", "POLICY_REJECTED")
+                .containsEntry("reason_code", "POLICY_CHANGED_BEFORE_EXECUTION")
+            repeat(3) { assertThat(call(body(task(agent))).statusCode()).isEqualTo(200) }
+        }
+
+        @Test
+        fun `oversized permit ttl fails closed without invoking provider`() {
+            val agent = ids.next()
+            val taskId = ids.next()
+            val key = ids.next()
+            tasks.decisions[taskId] = { now -> permitContext(taskId, agent, now, permitExpiresAt = now.plusSeconds(10)) }
+
+            assertProblem(call(body(taskId), key), 403, "AUTH_FORBIDDEN")
+            assertThat(provider.calls.get()).isZero()
+            assertThat(idempotencyRow(key)).isNull()
+            assertThat(auditRows(taskId).single())
+                .containsEntry("outcome", "POLICY_REJECTED")
+                .containsEntry("reason_code", "PERMIT_TTL_EXCEEDED")
+            repeat(3) { assertThat(call(body(task(agent))).statusCode()).isEqualTo(200) }
+        }
+
+        @Test
+        fun `interrupted caller before provider starts releases key, refunds quota, allows retry and restores interrupt flag`() {
+            val agent = ids.next()
+            val taskId = task(agent)
+            val key = ids.next()
+            val hold = CountDownLatch(1)
+            val submitted = CountDownLatch(1)
+            executor.holdBeforeRun.set(hold)
+            executor.submitted.set(submitted)
+
+            val outcome =
+                runInterruptedInference(
+                    taskId = taskId,
+                    key = key,
+                    traceId = "trace-interrupt-before-start",
+                    awaitParked = { assertThat(submitted.await(5, TimeUnit.SECONDS)).isTrue() },
+                    release = {
+                        executor.holdBeforeRun.set(null)
+                        executor.submitted.set(null)
+                        hold.countDown()
+                    },
+                )
+
+            assertThat(outcome.thrown).isInstanceOf(ProblemException::class.java)
+            val problem = outcome.thrown as ProblemException
+            assertThat(problem.status).isEqualTo(503)
+            assertThat(problem.code).isEqualTo("DEPENDENCY_UNAVAILABLE")
+            assertThat(problem.retryAfterSeconds).isEqualTo(1L)
+            assertThat(outcome.interruptedAfter).isTrue()
+            assertThat(provider.calls.get()).isZero()
+            assertThat(idempotencyRow(key)).isNull()
+            assertThat(slotCount(agent)).isZero()
+            assertThat(auditRows(taskId).single())
+                .containsEntry("outcome", "PROVIDER_UNAVAILABLE")
+                .containsEntry("reason_code", "INTERRUPTED_BEFORE_PROVIDER_START")
+                .containsEntry("http_status", 503)
+
+            assertThat(call(body(taskId), key).statusCode()).isEqualTo(200)
+            assertThat(provider.calls.get()).isEqualTo(1)
+            // Per-minute quota was refunded, so 2 additional calls (total 3) succeed in the same minute.
+            repeat(2) { assertThat(call(body(task(agent))).statusCode()).isEqualTo(200) }
+        }
+
+        @Test
+        fun `interrupted caller after provider starts keeps key in progress, releases slot and restores interrupt flag`() {
+            val agent = ids.next()
+            val taskId = task(agent)
+            val key = ids.next()
+            val gate = CountDownLatch(1)
+            provider.gate.set(gate)
+            provider.started = CountDownLatch(1)
+
+            val outcome =
+                runInterruptedInference(
+                    taskId = taskId,
+                    key = key,
+                    traceId = "trace-interrupt-after-start",
+                    awaitParked = { assertThat(provider.started!!.await(5, TimeUnit.SECONDS)).isTrue() },
+                    release = { gate.countDown() },
+                )
+
+            assertThat(outcome.thrown).isInstanceOf(InterruptedException::class.java)
+            assertThat(outcome.interruptedAfter).isTrue()
+            assertThat(provider.calls.get()).isEqualTo(1)
+            assertThat(slotCount(agent)).isZero()
+            assertThat(idempotencyRow(key))
+                .isNotNull()
+                .containsEntry("state", "IN_PROGRESS")
+            assertProblem(call(body(taskId), key), 409, "IDEMPOTENCY_REQUEST_IN_PROGRESS")
+        }
+
+        private data class InterruptOutcome(
+            val thrown: Throwable?,
+            val interruptedAfter: Boolean,
+        )
+
+        private fun runInterruptedInference(
+            taskId: UUID,
+            key: UUID,
+            traceId: String,
+            awaitParked: () -> Unit,
+            release: () -> Unit,
+        ): InterruptOutcome {
+            val thrown = AtomicReference<Throwable?>()
+            val interruptedAfter = AtomicBoolean(false)
+            val finished = CountDownLatch(1)
+            val callerThread =
+                Thread {
+                    try {
+                        inferenceService.infer(
+                            InferenceRequest(taskId, "ai-agent.action", "mock:fixture-v1", "Select a candidate action."),
+                            RequestMeta(
+                                Caller(TokenKind.SERVICE, "ai-agent-service", "ai-agent-service"),
+                                key,
+                                traceId,
+                                "/api/v1/internal/ai/inferences",
+                            ),
+                        )
+                    } catch (ex: ProblemException) {
+                        thrown.set(ex)
+                        interruptedAfter.set(Thread.currentThread().isInterrupted)
+                    } catch (ex: InterruptedException) {
+                        thrown.set(ex)
+                        interruptedAfter.set(Thread.currentThread().isInterrupted)
+                    } finally {
+                        finished.countDown()
+                    }
+                }.apply {
+                    uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { _, error -> thrown.set(error) }
+                }
+            callerThread.start()
+            try {
+                awaitParked()
+                awaitThreadState(callerThread, Thread.State.TIMED_WAITING)
+                callerThread.interrupt()
+                assertThat(finished.await(5, TimeUnit.SECONDS)).isTrue()
+            } finally {
+                release()
+            }
+            return InterruptOutcome(thrown.get(), interruptedAfter.get())
+        }
+
+        @Test
         fun `idempotency keys expire after 24 hours`() {
             val agent = ids.next()
             val task = task(agent)
@@ -555,29 +766,6 @@ class InferenceApiTest
             assertThat(again["inferenceId"]).isNotEqualTo(first["inferenceId"])
         }
 
-        private fun provisionAuditTestRoles() {
-            db
-                .sql(
-                    """
-                    DO $$
-                    BEGIN
-                        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ai_gateway_app_test') THEN
-                            CREATE ROLE ai_gateway_app_test LOGIN PASSWORD 'app-test-password'
-                                NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT;
-                        END IF;
-                        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${GatewayTestProperties.PURGE_TEST_USER}') THEN
-                            CREATE ROLE ${GatewayTestProperties.PURGE_TEST_USER}
-                                LOGIN PASSWORD '${GatewayTestProperties.PURGE_TEST_PASSWORD}'
-                                NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
-                        END IF;
-                    END
-                    $$;
-                    """.trimIndent(),
-                ).update()
-            db.sql("GRANT ai_gateway_app TO ai_gateway_app_test").update()
-            db.sql("GRANT ai_gateway_audit_purger TO ${GatewayTestProperties.PURGE_TEST_USER}").update()
-        }
-
         private fun assertUnconfiguredPurgeFailsClosed(expiredTask: UUID) {
             val unconfigured =
                 InferenceAudit(
@@ -594,7 +782,7 @@ class InferenceApiTest
             dbNow: Instant,
             expiredId: UUID,
         ) {
-            val appJdbc = JdbcClient.create(DriverManagerDataSource(TestDatabase.url, "ai_gateway_app_test", "app-test-password"))
+            val appJdbc = JdbcClient.create(DriverManagerDataSource(accounts.url, accounts.appUser, accounts.appPassword))
             val insertedId = ids.next()
             appJdbc
                 .sql(
@@ -619,29 +807,39 @@ class InferenceApiTest
 
         private fun assertOwnerRoleAuditPermissions(expiredId: UUID) {
             assertThatThrownBy {
-                db.sql("UPDATE inference_audit SET outcome = 'X' WHERE id = :id").param("id", expiredId).update()
+                ownerDb.sql("UPDATE inference_audit SET outcome = 'X' WHERE id = :id").param("id", expiredId).update()
             }.hasMessageContaining("append-only")
             assertThatThrownBy {
-                db.sql("DELETE FROM inference_audit WHERE id = :id").param("id", expiredId).update()
+                ownerDb.sql("DELETE FROM inference_audit WHERE id = :id").param("id", expiredId).update()
             }.hasMessageContaining("append-only")
-            assertThatThrownBy { db.sql("TRUNCATE inference_audit").update() }
+            assertThatThrownBy { ownerDb.sql("TRUNCATE inference_audit").update() }
                 .hasMessageContaining("cannot be truncated")
         }
 
         private fun assertPurgerRoleAuditPermissions(
+            dbNow: Instant,
             recentId: UUID,
             expiredId: UUID,
             recentTask: UUID,
             expiredTask: UUID,
         ) {
-            val purgeDs =
-                DriverManagerDataSource(
-                    TestDatabase.url,
-                    GatewayTestProperties.PURGE_TEST_USER,
-                    GatewayTestProperties.PURGE_TEST_PASSWORD,
-                )
+            val purgeDs = DriverManagerDataSource(accounts.url, accounts.purgerUser, accounts.purgerPassword)
             val purgeTx = TransactionTemplate(DataSourceTransactionManager(purgeDs))
             val purgeJdbc = JdbcClient.create(purgeDs)
+            assertThatThrownBy {
+                purgeTx.executeWithoutResult {
+                    purgeJdbc.sql("SET LOCAL ROLE ai_gateway_audit_purger").update()
+                    purgeJdbc
+                        .sql(
+                            """
+                            INSERT INTO inference_audit (id, occurred_at, trace_id, outcome, http_status)
+                            VALUES (:id, :at, 'purger-insert-blocked', 'SUCCEEDED', 200)
+                            """.trimIndent(),
+                        ).param("id", ids.next())
+                        .param("at", dbNow.atOffset(ZoneOffset.UTC))
+                        .update()
+                }
+            }.isInstanceOf(Exception::class.java)
             assertThatThrownBy {
                 purgeTx.executeWithoutResult {
                     purgeJdbc.sql("SET LOCAL ROLE ai_gateway_audit_purger").update()
@@ -671,12 +869,12 @@ class InferenceApiTest
             taskId: UUID,
             agentId: UUID,
             now: Instant,
-            deadline: Instant? = now.plusSeconds(300),
-            activeUntil: Instant? = now.plusSeconds(600),
-            permitExpiresAt: Instant? = now.plusSeconds(10),
-            agentVersion: Long? = 1L,
-            agentKillSwitchGeneration: Long? = 0L,
-            globalKillSwitchGeneration: Long? = 0L,
+            deadline: Instant = now.plusSeconds(300),
+            activeUntil: Instant = now.plusSeconds(600),
+            permitExpiresAt: Instant = now.plusSeconds(2),
+            agentVersion: Long = 1L,
+            agentKillSwitchGeneration: Long = 0L,
+            globalKillSwitchGeneration: Long = 0L,
         ) = TaskDecision.Allowed(
             TaskContext(
                 taskId = taskId,
@@ -708,7 +906,7 @@ class InferenceApiTest
                 } else {
                     "NEW.task_id = '$taskId'::uuid"
                 }
-            db
+            ownerDb
                 .sql(
                     """
                     CREATE FUNCTION $fnName() RETURNS trigger AS $$
@@ -721,7 +919,7 @@ class InferenceApiTest
                     $$ LANGUAGE plpgsql
                     """.trimIndent(),
                 ).update()
-            db
+            ownerDb
                 .sql(
                     """
                     CREATE TRIGGER $trgName BEFORE INSERT ON $failTable
@@ -741,13 +939,29 @@ class InferenceApiTest
                     .containsEntry("response_status", null)
                     .containsEntry("response_body", null)
             } finally {
-                db.sql("DROP TRIGGER IF EXISTS $trgName ON $failTable").update()
-                db.sql("DROP FUNCTION IF EXISTS $fnName()").update()
+                ownerDb.sql("DROP TRIGGER IF EXISTS $trgName ON $failTable").update()
+                ownerDb.sql("DROP FUNCTION IF EXISTS $fnName()").update()
             }
 
             val retry = call(body(taskId), key)
             assertProblem(retry, 409, "IDEMPOTENCY_REQUEST_IN_PROGRESS")
             assertThat(provider.calls.get()).isEqualTo(1)
+        }
+
+        private fun slotCount(agent: UUID): Int =
+            db
+                .sql("SELECT count(*) FROM inference_slot WHERE agent_id = :agent")
+                .param("agent", agent)
+                .query(Int::class.java)
+                .single()
+
+        private fun awaitThreadState(
+            thread: Thread,
+            expected: Thread.State,
+        ) {
+            val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (thread.state != expected && System.nanoTime() < until) Thread.onSpinWait()
+            assertThat(thread.state).isEqualTo(expected)
         }
 
         private fun idempotencyRow(key: UUID): Map<String, Any?>? =

@@ -21,11 +21,22 @@ data class GatewayProperties(
         val callers: Set<String> = setOf("ai-agent-service"),
     )
 
-    /** Server-side inference deadline. */
+    /** Server-side inference deadline and short permit TTL ceiling. */
     data class Inference(
         val timeout: Duration = Duration.ofSeconds(10),
         val maxOutputTokens: Int = 256,
-    )
+        val maxPermitTtl: Duration = MAX_PERMIT_TTL_LIMIT,
+    ) {
+        init {
+            require(maxPermitTtl > Duration.ZERO && maxPermitTtl <= MAX_PERMIT_TTL_LIMIT) {
+                "ai.gateway.inference.max-permit-ttl must be in (0, 5s]"
+            }
+        }
+
+        companion object {
+            val MAX_PERMIT_TTL_LIMIT: Duration = Duration.ofSeconds(5)
+        }
+    }
 
     /** D-V41-28: one concurrent inference per agent; per-minute call limits are settings. */
     data class Limits(

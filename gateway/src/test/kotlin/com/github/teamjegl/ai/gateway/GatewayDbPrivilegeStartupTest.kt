@@ -1,0 +1,68 @@
+package com.github.teamjegl.ai.gateway
+
+import com.github.teamjegl.ai.shared.TestDatabase
+import com.github.teamjegl.ai.shared.TestIssuer
+import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.assertThatThrownBy
+import org.junit.jupiter.api.Test
+import org.springframework.boot.WebApplicationType
+import org.springframework.boot.builder.SpringApplicationBuilder
+import org.springframework.context.ConfigurableApplicationContext
+
+class GatewayDbPrivilegeStartupTest {
+    private val accounts = GatewayTestProperties.accounts
+
+    @Test
+    fun `startup fails when runtime datasource uses table owner account`() {
+        assertStartupBlocked(accounts.migratorUser, accounts.migratorPassword, "must not own or inherit owner")
+    }
+
+    @Test
+    fun `startup fails when runtime datasource uses superuser account`() {
+        assertStartupBlocked(TestDatabase.user, TestDatabase.password, "must not be SUPERUSER")
+    }
+
+    @Test
+    fun `startup fails when runtime datasource uses audit purger account`() {
+        assertStartupBlocked(accounts.purgerUser, accounts.purgerPassword, "must not be a member of purger role")
+    }
+
+    @Test
+    fun `startup succeeds when runtime datasource uses least-privilege app login`() {
+        bootWith(accounts.appUser, accounts.appPassword).use { context ->
+            assertThat(context.isActive).isTrue()
+        }
+    }
+
+    private fun assertStartupBlocked(
+        username: String,
+        password: String,
+        expectedReason: String,
+    ) {
+        assertThatThrownBy { bootWith(username, password).close() }
+            .satisfies({ thrown ->
+                val root = generateSequence(thrown) { it.cause }.last()
+                assertThat(root)
+                    .isInstanceOf(IllegalStateException::class.java)
+                    .hasMessageContaining(expectedReason)
+            })
+    }
+
+    private fun bootWith(
+        username: String,
+        password: String,
+    ): ConfigurableApplicationContext =
+        SpringApplicationBuilder(GatewayApplication::class.java)
+            .web(WebApplicationType.SERVLET)
+            .run(
+                "--server.port=0",
+                "--spring.datasource.url=${accounts.url}",
+                "--spring.datasource.username=$username",
+                "--spring.datasource.password=$password",
+                "--spring.datasource.hikari.maximum-pool-size=2",
+                "--spring.flyway.user=${accounts.migratorUser}",
+                "--spring.flyway.password=${accounts.migratorPassword}",
+                "--ai.gateway.security.issuer=${TestIssuer.issuer}",
+                "--ai.gateway.security.jwk-set-uri=${TestIssuer.jwks}",
+            )
+}
