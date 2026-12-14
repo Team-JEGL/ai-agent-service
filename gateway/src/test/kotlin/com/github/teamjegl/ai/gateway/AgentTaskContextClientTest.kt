@@ -59,15 +59,66 @@ class AgentTaskContextClientTest {
     )
 
     @Test
-    fun `a permit allows the task with the agent and deadline`() {
-        body = """{"taskId":"$task","agentId":"$agent","featureKey":"ai-agent.action","deadline":"2026-12-14T00:05:00Z"}"""
+    fun `a permit allows the task with the agent, deadline and fence metadata`() {
+        body =
+            """
+            {
+              "taskId": "$task",
+              "agentId": "$agent",
+              "featureKey": "ai-agent.action",
+              "deadline": "2026-12-14T00:05:00Z",
+              "activeUntil": "2026-12-14T01:00:00Z",
+              "permitExpiresAt": "2026-12-14T00:00:20Z",
+              "agentVersion": 7,
+              "agentKillSwitchGeneration": 2,
+              "globalKillSwitchGeneration": 5
+            }
+            """.trimIndent()
         val decision = client().resolve(caller, task, "ai-agent.action")
         assertThat(decision).isInstanceOf(TaskDecision.Allowed::class.java)
         val context = (decision as TaskDecision.Allowed).context
         assertThat(context.agentId).isEqualTo(agent)
         assertThat(context.deadline).isEqualTo(Instant.parse("2026-12-14T00:05:00Z"))
+        assertThat(context.activeUntil).isEqualTo(Instant.parse("2026-12-14T01:00:00Z"))
+        assertThat(context.permitExpiresAt).isEqualTo(Instant.parse("2026-12-14T00:00:20Z"))
+        assertThat(context.agentVersion).isEqualTo(7L)
+        assertThat(context.agentKillSwitchGeneration).isEqualTo(2L)
+        assertThat(context.globalKillSwitchGeneration).isEqualTo(5L)
         assertThat(seenAuthorization).isEqualTo("Bearer test-token-ai-agent-service")
         assertThat(seenQuery).isEqualTo("featureKey=ai-agent.action")
+    }
+
+    @Test
+    fun `optional permit fields default to null and malformed fields fail closed`() {
+        body = """{"taskId":"$task","agentId":"$agent","featureKey":"ai-agent.action","deadline":null}"""
+        val minimal = (client().resolve(caller, task, "ai-agent.action") as TaskDecision.Allowed).context
+        assertThat(minimal.deadline).isNull()
+        assertThat(minimal.activeUntil).isNull()
+        assertThat(minimal.permitExpiresAt).isNull()
+        assertThat(minimal.agentVersion).isNull()
+        assertThat(minimal.agentKillSwitchGeneration).isNull()
+        assertThat(minimal.globalKillSwitchGeneration).isNull()
+
+        val malformedBodies =
+            listOf(
+                """{"taskId":"$task","agentId":"$agent","featureKey":"ai-agent.action","deadline":"not-an-instant"}""",
+                """{"taskId":"$task","agentId":"$agent","featureKey":"ai-agent.action","deadline":123}""",
+                """{"taskId":"$task","agentId":"$agent","featureKey":"ai-agent.action","activeUntil":"bad"}""",
+                """{"taskId":"$task","agentId":"$agent","featureKey":"ai-agent.action","activeUntil":123}""",
+                """{"taskId":"$task","agentId":"$agent","featureKey":"ai-agent.action","permitExpiresAt":"bad"}""",
+                """{"taskId":"$task","agentId":"$agent","featureKey":"ai-agent.action","agentVersion":"3"}""",
+                """{"taskId":"$task","agentId":"$agent","featureKey":"ai-agent.action","agentVersion":1.5}""",
+                """{"taskId":"$task","agentId":"$agent","featureKey":"ai-agent.action","agentVersion":true}""",
+                """{"taskId":"$task","agentId":"$agent","featureKey":"ai-agent.action","agentKillSwitchGeneration":"x"}""",
+                """{"taskId":"$task","agentId":"$agent","featureKey":"ai-agent.action","globalKillSwitchGeneration":2.5}""",
+                """[]""",
+            )
+        malformedBodies.forEach { bad ->
+            body = bad
+            assertThat(client().resolve(caller, task, "ai-agent.action"))
+                .describedAs("body=%s", bad)
+                .isEqualTo(TaskDecision.Unavailable)
+        }
     }
 
     @Test

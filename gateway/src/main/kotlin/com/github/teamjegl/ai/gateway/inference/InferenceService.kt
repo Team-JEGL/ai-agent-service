@@ -19,6 +19,7 @@ import com.github.teamjegl.ai.shared.ProblemException
 import com.github.teamjegl.ai.shared.Problems
 import com.github.teamjegl.common.core.UuidV7Generator
 import org.springframework.stereotype.Service
+import org.springframework.transaction.support.TransactionTemplate
 import tools.jackson.databind.ObjectMapper
 import java.time.Clock
 import java.time.Duration
@@ -26,8 +27,10 @@ import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicReference
 
 /** A final HTTP response. Stored responses are replayed byte for byte. */
 data class InferenceResponse(
@@ -49,7 +52,7 @@ data class RequestMeta(
  * timeout) are stored and replayed for the key's retention period.
  */
 @Service
-@Suppress("TooManyFunctions")
+@Suppress("LongParameterList", "TooManyFunctions")
 class InferenceService(
     private val tasks: TaskContextResolver,
     private val keys: IdempotencyStore,
@@ -61,6 +64,7 @@ class InferenceService(
     private val clock: Clock,
     private val mapper: ObjectMapper,
     private val executor: ExecutorService,
+    private val transactions: TransactionTemplate,
 ) {
     private val ids = UuidV7Generator()
 
@@ -73,7 +77,7 @@ class InferenceService(
         val hash = request.hash()
         replayOrClaim(ref, hash, request, meta, context)?.let { return it }
         val started = clock.instant()
-        val deadline = listOfNotNull(started + properties.inference.timeout, context.deadline).min()
+        val deadline = effectiveDeadline(started, context)
         val lease = Duration.between(started, deadline).coerceAtLeast(Duration.ZERO) + LEASE_MARGIN
         val slot =
             when (val decision = quota.acquire(context.agentId, meta.caller.clientId, request.featureKey, started, lease)) {
@@ -88,7 +92,7 @@ class InferenceService(
                 }
             }
         try {
-            return execute(request, meta, context, ref, deadline, started)
+            return execute(request, meta, context, ref, slot, started)
         } finally {
             quota.release(slot)
         }
@@ -166,57 +170,167 @@ class InferenceService(
         meta: RequestMeta,
         context: TaskContext,
         ref: KeyRef,
-        deadline: Instant,
+        slot: Slot,
         started: Instant,
     ): InferenceResponse {
         val provider = providers.firstOrNull { it.supports(request.modelId) }
+        if (provider == null) {
+            keys.release(ref)
+            quota.refund(slot)
+            throw ProblemException(400, Problems.VALIDATION_FAILED, listOf(FieldError("/modelId", "UNSUPPORTED_VALUE")))
+        }
+        val fresh = recheckPolicy(request, meta, context, ref, slot)
+        val deadline = effectiveDeadline(started, fresh)
         val remaining = Duration.between(clock.instant(), deadline)
-        if (provider == null || remaining <= Duration.ZERO) {
+        if (remaining <= Duration.ZERO) {
             // Known not to have reached the provider: nothing is stored and the same key may run again.
             keys.release(ref)
-            if (provider == null) {
-                throw ProblemException(400, Problems.VALIDATION_FAILED, listOf(FieldError("/modelId", "UNSUPPORTED_VALUE")))
-            }
-            reject(meta, request, context, AuditOutcome.TIMED_OUT, "DEADLINE_BEFORE_PROVIDER", 504)
+            quota.refund(slot)
+            reject(meta, request, fresh, AuditOutcome.TIMED_OUT, "DEADLINE_BEFORE_PROVIDER", 504)
             throw timeout()
         }
-        val outcome =
-            call(provider, ProviderRequest(request.modelId, request.input, properties.inference.maxOutputTokens, deadline), remaining)
+        val providerRequest = ProviderRequest(request.modelId, request.input, properties.inference.maxOutputTokens, deadline)
+        val result = call(provider, providerRequest, remaining)
         val finished = clock.instant()
-        return when (outcome) {
-            is ProviderOutcome.Completed -> {
-                succeed(provider, request, meta, context, ref, outcome, started, finished)
-            }
+        return finish(provider, request, meta, fresh, ref, slot, result, started, finished)
+    }
 
-            is ProviderOutcome.Unavailable -> {
-                if (!outcome.invoked) {
+    private fun recheckPolicy(
+        request: InferenceRequest,
+        meta: RequestMeta,
+        initial: TaskContext,
+        ref: KeyRef,
+        slot: Slot,
+    ): TaskContext {
+        val fresh =
+            when (val decision = tasks.resolve(meta.caller, request.taskId, request.featureKey)) {
+                is TaskDecision.Allowed -> {
+                    decision.context
+                }
+
+                is TaskDecision.Denied -> {
                     keys.release(ref)
-                    reject(meta, request, context, AuditOutcome.PROVIDER_UNAVAILABLE, "PROVIDER_NOT_INVOKED", 503)
+                    quota.refund(slot)
+                    reject(meta, request, initial, AuditOutcome.POLICY_REJECTED, decision.reason, 403)
+                    throw ProblemException(403, "AUTH_FORBIDDEN")
+                }
+
+                TaskDecision.Unavailable -> {
+                    keys.release(ref)
+                    quota.refund(slot)
+                    reject(meta, request, initial, AuditOutcome.DEPENDENCY_UNAVAILABLE, "EXECUTION_POLICY_UNAVAILABLE", 503)
                     throw ProblemException(503, "DEPENDENCY_UNAVAILABLE", retryAfterSeconds = 1)
                 }
-                fail(provider, request, meta, context, ref, Failure.UNAVAILABLE, started, finished)
+            }
+        val violation = fenceViolation(initial, fresh, clock.instant())
+        if (violation != null) {
+            keys.release(ref)
+            quota.refund(slot)
+            reject(meta, request, initial, AuditOutcome.POLICY_REJECTED, violation, 403)
+            throw ProblemException(403, "AUTH_FORBIDDEN")
+        }
+        return fresh
+    }
+
+    private fun fenceViolation(
+        initial: TaskContext,
+        fresh: TaskContext,
+        now: Instant,
+    ): String? =
+        when {
+            fresh.agentId != initial.agentId ||
+                fresh.agentVersion != initial.agentVersion ||
+                fresh.agentKillSwitchGeneration != initial.agentKillSwitchGeneration ||
+                fresh.globalKillSwitchGeneration != initial.globalKillSwitchGeneration -> "POLICY_CHANGED_BEFORE_EXECUTION"
+
+            fresh.activeUntil != null && !now.isBefore(fresh.activeUntil) -> "ACTIVITY_PERIOD_ENDED"
+
+            fresh.permitExpiresAt != null && !now.isBefore(fresh.permitExpiresAt) -> "PERMIT_EXPIRED"
+
+            else -> null
+        }
+
+    private fun effectiveDeadline(
+        started: Instant,
+        context: TaskContext,
+    ): Instant = listOfNotNull(started + properties.inference.timeout, context.deadline, context.activeUntil).min()
+
+    @Suppress("LongParameterList")
+    private fun finish(
+        provider: AiProvider,
+        request: InferenceRequest,
+        meta: RequestMeta,
+        context: TaskContext,
+        ref: KeyRef,
+        slot: Slot,
+        result: CallResult,
+        started: Instant,
+        finished: Instant,
+    ): InferenceResponse =
+        when (result) {
+            is CallResult.Outcome -> {
+                when (val outcome = result.outcome) {
+                    is ProviderOutcome.Completed -> {
+                        succeed(provider, request, meta, context, ref, outcome, started, finished)
+                    }
+
+                    is ProviderOutcome.Unavailable -> {
+                        if (!outcome.invoked) {
+                            keys.release(ref)
+                            quota.refund(slot)
+                            reject(meta, request, context, AuditOutcome.PROVIDER_UNAVAILABLE, "PROVIDER_NOT_INVOKED", 503)
+                            throw ProblemException(503, "DEPENDENCY_UNAVAILABLE", retryAfterSeconds = 1)
+                        }
+                        fail(provider, request, meta, context, ref, Failure.UNAVAILABLE, started, finished)
+                    }
+                }
             }
 
-            null -> {
+            CallResult.TimedOutBeforeStart -> {
+                keys.release(ref)
+                quota.refund(slot)
+                reject(meta, request, context, AuditOutcome.TIMED_OUT, "TIMEOUT_BEFORE_PROVIDER_START", 504)
+                throw timeout()
+            }
+
+            CallResult.TimedOutAfterStart -> {
                 fail(provider, request, meta, context, ref, Failure.TIMEOUT, started, finished)
             }
         }
-    }
 
-    /** Runs the provider; null means the deadline passed and the call was cancelled. */
+    /** Runs the provider under an atomic start guard so a timeout before start never stores a final 504. */
+    @Suppress("ReturnCount")
     private fun call(
         provider: AiProvider,
         request: ProviderRequest,
         remaining: Duration,
-    ): ProviderOutcome? {
-        val future = executor.submit<ProviderOutcome> { provider.infer(request) }
+    ): CallResult {
+        val state = AtomicReference(CallState.QUEUED)
+        val future =
+            try {
+                executor.submit<ProviderOutcome> {
+                    if (!state.compareAndSet(CallState.QUEUED, CallState.RUNNING)) {
+                        ProviderOutcome.Unavailable(invoked = false)
+                    } else {
+                        provider.infer(request)
+                    }
+                }
+            } catch (_: RejectedExecutionException) {
+                return CallResult.Outcome(ProviderOutcome.Unavailable(invoked = false))
+            }
         return try {
-            future.get(remaining.toNanos(), TimeUnit.NANOSECONDS)
+            CallResult.Outcome(future.get(remaining.toNanos(), TimeUnit.NANOSECONDS))
         } catch (_: TimeoutException) {
-            future.cancel(true)
-            null
+            if (state.compareAndSet(CallState.QUEUED, CallState.CANCELLED_BEFORE_START)) {
+                future.cancel(true)
+                CallResult.TimedOutBeforeStart
+            } else {
+                future.cancel(true)
+                CallResult.TimedOutAfterStart
+            }
         } catch (_: ExecutionException) {
-            ProviderOutcome.Unavailable(invoked = true)
+            val invoked = state.get() == CallState.RUNNING
+            CallResult.Outcome(ProviderOutcome.Unavailable(invoked = invoked))
         } catch (interrupted: InterruptedException) {
             future.cancel(true)
             Thread.currentThread().interrupt()
@@ -252,16 +366,18 @@ class InferenceService(
                     "cost" to mapOf("amountMinor" to 0),
                 ),
             )
-        keys.complete(ref, 200, body, inferenceId, finished)
-        meter.record(attempt(provider, request, meta, context, inferenceId, "SUCCEEDED", started, finished, outcome))
-        audit.record(
-            entry(meta, request, context, AuditOutcome.SUCCEEDED, null, 200).copy(
-                inferenceId = inferenceId,
-                durationMs = Duration.between(started, finished).toMillis(),
-                usage = outcome.usage,
-                costAmountMinor = 0,
-            ),
-        )
+        transactions.executeWithoutResult {
+            meter.record(attempt(provider, request, meta, context, inferenceId, "SUCCEEDED", started, finished, outcome))
+            audit.record(
+                entry(meta, request, context, AuditOutcome.SUCCEEDED, null, 200).copy(
+                    inferenceId = inferenceId,
+                    durationMs = Duration.between(started, finished).toMillis(),
+                    usage = outcome.usage,
+                    costAmountMinor = 0,
+                ),
+            )
+            keys.complete(ref, 200, body, inferenceId, finished)
+        }
         return InferenceResponse(200, body)
     }
 
@@ -278,12 +394,14 @@ class InferenceService(
     ): InferenceResponse {
         val problem = Problems.problem(failure.status, failure.code, meta.instance, meta.traceId, title = failure.title)
         val body = mapper.writeValueAsString(problem)
-        keys.complete(ref, failure.status, body, null, finished)
-        meter.record(attempt(provider, request, meta, context, null, failure.attempt, started, finished, null))
-        audit.record(
-            entry(meta, request, context, failure.audit, failure.attempt, failure.status)
-                .copy(durationMs = Duration.between(started, finished).toMillis()),
-        )
+        transactions.executeWithoutResult {
+            meter.record(attempt(provider, request, meta, context, null, failure.attempt, started, finished, null))
+            audit.record(
+                entry(meta, request, context, failure.audit, failure.attempt, failure.status)
+                    .copy(durationMs = Duration.between(started, finished).toMillis()),
+            )
+            keys.complete(ref, failure.status, body, null, finished)
+        }
         return InferenceResponse(failure.status, body)
     }
 
@@ -341,6 +459,22 @@ class InferenceService(
         modelId = request.modelId,
         reasonCode = reason,
     )
+
+    private enum class CallState {
+        QUEUED,
+        RUNNING,
+        CANCELLED_BEFORE_START,
+    }
+
+    private sealed interface CallResult {
+        data class Outcome(
+            val outcome: ProviderOutcome,
+        ) : CallResult
+
+        data object TimedOutBeforeStart : CallResult
+
+        data object TimedOutAfterStart : CallResult
+    }
 
     private enum class Failure(
         val status: Int,

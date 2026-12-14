@@ -63,22 +63,75 @@ class AgentTaskContextClient(
 
     private fun denied(status: HttpStatusCode) = status.value() == 404 || status.value() == 409
 
+    @Suppress("ReturnCount")
     private fun permit(
         body: JsonNode?,
         taskId: UUID,
         featureKey: String,
     ): TaskDecision {
-        val agentId = parseUuid7(body?.get("agentId")?.asString())
-        val sameTask = body?.get("taskId")?.asString() == taskId.toString()
-        val sameFeature = body?.get("featureKey")?.asString() == featureKey
+        if (body == null || !body.isObject) return TaskDecision.Unavailable
+        val agentId = text(body, "agentId")?.let(::parseUuid7)
+        val sameTask = text(body, "taskId") == taskId.toString()
+        val sameFeature = text(body, "featureKey") == featureKey
         if (agentId == null || !sameTask || !sameFeature) return TaskDecision.Unavailable
-        val deadline =
-            body
-                .get("deadline")
-                ?.takeUnless { it.isNull }
-                ?.asString()
-                ?.let(Instant::parse)
-        return TaskDecision.Allowed(TaskContext(taskId, agentId, featureKey, deadline))
+        val deadline = optionalInstant(body, "deadline") as? Parsed.Ok ?: return TaskDecision.Unavailable
+        val activeUntil = optionalInstant(body, "activeUntil") as? Parsed.Ok ?: return TaskDecision.Unavailable
+        val permitExpiresAt = optionalInstant(body, "permitExpiresAt") as? Parsed.Ok ?: return TaskDecision.Unavailable
+        val agentVersion = optionalLong(body, "agentVersion") as? Parsed.Ok ?: return TaskDecision.Unavailable
+        val agentKillSwitchGeneration =
+            optionalLong(body, "agentKillSwitchGeneration") as? Parsed.Ok ?: return TaskDecision.Unavailable
+        val globalKillSwitchGeneration =
+            optionalLong(body, "globalKillSwitchGeneration") as? Parsed.Ok ?: return TaskDecision.Unavailable
+        return TaskDecision.Allowed(
+            TaskContext(
+                taskId = taskId,
+                agentId = agentId,
+                featureKey = featureKey,
+                deadline = deadline.value,
+                activeUntil = activeUntil.value,
+                permitExpiresAt = permitExpiresAt.value,
+                agentVersion = agentVersion.value,
+                agentKillSwitchGeneration = agentKillSwitchGeneration.value,
+                globalKillSwitchGeneration = globalKillSwitchGeneration.value,
+            ),
+        )
+    }
+
+    private fun text(
+        body: JsonNode,
+        field: String,
+    ): String? = body.get(field)?.takeIf { it.isString }?.asString()
+
+    private fun optionalInstant(
+        body: JsonNode,
+        field: String,
+    ): Parsed<Instant> {
+        val node = body.get(field)
+        return when {
+            node == null || node.isNull -> Parsed.Ok(null)
+            !node.isString -> Parsed.Invalid
+            else -> runCatching { Instant.parse(node.asString()) }.fold({ Parsed.Ok(it) }, { Parsed.Invalid })
+        }
+    }
+
+    private fun optionalLong(
+        body: JsonNode,
+        field: String,
+    ): Parsed<Long> {
+        val node = body.get(field)
+        return when {
+            node == null || node.isNull -> Parsed.Ok(null)
+            node.isIntegralNumber && node.canConvertToLong() -> Parsed.Ok(node.longValue())
+            else -> Parsed.Invalid
+        }
+    }
+
+    private sealed interface Parsed<out T> {
+        data class Ok<T>(
+            val value: T?,
+        ) : Parsed<T>
+
+        data object Invalid : Parsed<Nothing>
     }
 
     companion object {
