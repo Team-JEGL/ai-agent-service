@@ -32,6 +32,15 @@ AI_AGENT_MIGRATION_DB_USER="${AI_AGENT_MIGRATION_DB_USER:-ai_agent_migrator}"
 AI_AGENT_DB_USER="${AI_AGENT_DB_USER:-ai_agent_app_login}"
 AI_AGENT_AUDIT_PURGE_DB_USER="${AI_AGENT_AUDIT_PURGE_DB_USER:-ai_agent_audit_purger_login}"
 
+MAX_PG_IDENTIFIER_BYTES=63
+
+utf8_byte_length() {
+  local value="$1"
+  local len
+  len="$(printf '%s' "$value" | wc -c)"
+  printf '%s' "${len//[[:space:]]/}"
+}
+
 validate_distinct_roles() {
   local -a entries=(
     "NOLOGIN functional role (ai_gateway_app):ai_gateway_app"
@@ -45,7 +54,16 @@ validate_distinct_roles() {
     "AI_AGENT_DB_USER:${AI_AGENT_DB_USER}"
     "AI_AGENT_AUDIT_PURGE_DB_USER:${AI_AGENT_AUDIT_PURGE_DB_USER}"
   )
-  local i j left_label left_val right_label right_val
+  local i j left_label left_val right_label right_val byte_len
+  for ((i = 0; i < ${#entries[@]}; i++)); do
+    left_label="${entries[i]%%:*}"
+    left_val="${entries[i]#*:}"
+    byte_len="$(utf8_byte_length "$left_val")"
+    if (( byte_len > MAX_PG_IDENTIFIER_BYTES )); then
+      echo "ERROR: PostgreSQL role/login name for $left_label is ${byte_len} UTF-8 bytes, exceeding the ${MAX_PG_IDENTIFIER_BYTES}-byte identifier limit (PostgreSQL truncates longer identifiers)." >&2
+      exit 1
+    fi
+  done
   for ((i = 0; i < ${#entries[@]}; i++)); do
     left_label="${entries[i]%%:*}"
     left_val="${entries[i]#*:}"
