@@ -1,0 +1,33 @@
+# Local development PostgreSQL with separated migration owner, least-privilege app login,
+# and dedicated audit purger login for both ai-gateway and ai-agent-service.
+#
+# Supply every password via environment variables or a gitignored .env file (see deploy/.env.example).
+services:
+  postgres:
+    image: postgres:18.7
+    environment:
+      POSTGRES_USER: ${POSTGRES_ADMIN_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?POSTGRES_ADMIN_PASSWORD must be set}
+      AI_GATEWAY_DB_NAME: ${AI_GATEWAY_DB_NAME:-ai_gateway}
+      AI_GATEWAY_MIGRATION_DB_USER: ${AI_GATEWAY_MIGRATION_DB_USER:-ai_gateway_migrator}
+      AI_GATEWAY_MIGRATION_DB_PASSWORD: ${AI_GATEWAY_MIGRATION_DB_PASSWORD:?AI_GATEWAY_MIGRATION_DB_PASSWORD must be set}
+      AI_GATEWAY_DB_USER: ${AI_GATEWAY_DB_USER:-ai_gateway_app_login}
+      AI_GATEWAY_DB_PASSWORD: ${AI_GATEWAY_DB_PASSWORD:?AI_GATEWAY_DB_PASSWORD must be set}
+      AI_GATEWAY_AUDIT_PURGE_DB_USER: ${AI_GATEWAY_AUDIT_PURGE_DB_USER:-ai_gateway_audit_purger_login}
+      AI_GATEWAY_AUDIT_PURGE_DB_PASSWORD: ${AI_GATEWAY_AUDIT_PURGE_DB_PASSWORD:?AI_GATEWAY_AUDIT_PURGE_DB_PASSWORD must be set}
+      AI_AGENT_DB_NAME: ${AI_AGENT_DB_NAME:-ai_agent}
+      AI_AGENT_MIGRATION_DB_USER: ${AI_AGENT_MIGRATION_DB_USER:-ai_agent_migrator}
+      AI_AGENT_MIGRATION_DB_PASSWORD: ${AI_AGENT_MIGRATION_DB_PASSWORD:?AI_AGENT_MIGRATION_DB_PASSWORD must be set}
+      AI_AGENT_DB_USER: ${AI_AGENT_DB_USER:-ai_agent_app_login}
+      AI_AGENT_DB_PASSWORD: ${AI_AGENT_DB_PASSWORD:?AI_AGENT_DB_PASSWORD must be set}
+      AI_AGENT_AUDIT_PURGE_DB_USER: ${AI_AGENT_AUDIT_PURGE_DB_USER:-ai_agent_audit_purger_login}
+      AI_AGENT_AUDIT_PURGE_DB_PASSWORD: ${AI_AGENT_AUDIT_PURGE_DB_PASSWORD:?AI_AGENT_AUDIT_PURGE_DB_PASSWORD must be set}
+    ports:
+      - "127.0.0.1:${AI_POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - ./postgres/init-roles.sh:/docker-entrypoint-initdb.d/01-init-roles.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_ADMIN_USER:-postgres}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10

@@ -39,12 +39,18 @@ Team-JEGL의 AI Agent와 AI Gateway 저장소입니다. Kotlin, Spring Boot, Pos
 
 Java 25, PostgreSQL 18이 필요합니다. 먼저 인접한 `platform-common` 저장소에서 CI에 고정된 리비전을 `./gradlew --no-daemon --max-workers=2 publishToMavenLocal`로 게시합니다.
 
+감사 로그 권한 분리(D-V41-22·D-V41-28)를 위해 각 서비스는 **마이그레이션 소유자 / 최소 권한 앱 로그인 / 감사 정리 전용 로그인** 3개 계정을 분리합니다. 로컬 PostgreSQL 부트스트랩(`deploy/compose.local.yml`, `deploy/postgres/init-roles.sh`, `deploy/.env.example`)과 운영 설치 절차는 [DB 역할 분리 및 설치 가이드](docs/DATABASE_ROLES.md)를 참고하세요. 앱이 감사 테이블 소유자·superuser·정리 역할 권한으로 기동되면 `AuditDbPrivilegeGuard`가 기동을 즉시 실패시킵니다.
+
 | 환경 변수 | 용도 |
 | --- | --- |
-| `AI_GATEWAY_DB_URL`, `AI_GATEWAY_DB_USER`, `AI_GATEWAY_DB_PASSWORD` | Gateway DB(Flyway `db/gateway`) |
+| `AI_GATEWAY_DB_URL`, `AI_GATEWAY_DB_USER`, `AI_GATEWAY_DB_PASSWORD` | Gateway 최소 권한 런타임 앱 로그인(`ai_gateway_app` 멤버) |
+| `AI_GATEWAY_MIGRATION_DB_USER`, `AI_GATEWAY_MIGRATION_DB_PASSWORD` | Gateway Flyway 마이그레이션 소유자(`ai_gateway_migrator`) |
+| `AI_GATEWAY_AUDIT_PURGE_DB_URL`(선택), `AI_GATEWAY_AUDIT_PURGE_DB_USER`, `AI_GATEWAY_AUDIT_PURGE_DB_PASSWORD` | Gateway 90일 만료 감사 정리 전용 로그인(`ai_gateway_audit_purger` 멤버) |
 | `AI_GATEWAY_JWT_ISSUER`, `AI_GATEWAY_JWT_JWK_SET_URI`(선택) | Gateway의 OIDC 발급자 |
 | `AI_AGENT_BASE_URL` | Gateway가 실행 허가를 확인할 Agent 주소 |
-| `AI_AGENT_DB_URL`, `AI_AGENT_DB_USER`, `AI_AGENT_DB_PASSWORD` | Agent DB(Flyway `db/agent`) |
+| `AI_AGENT_DB_URL`, `AI_AGENT_DB_USER`, `AI_AGENT_DB_PASSWORD` | Agent 최소 권한 런타임 앱 로그인(`ai_agent_app` 멤버) |
+| `AI_AGENT_MIGRATION_DB_USER`, `AI_AGENT_MIGRATION_DB_PASSWORD` | Agent Flyway 마이그레이션 소유자(`ai_agent_migrator`) |
+| `AI_AGENT_AUDIT_PURGE_DB_URL`(선택), `AI_AGENT_AUDIT_PURGE_DB_USER`, `AI_AGENT_AUDIT_PURGE_DB_PASSWORD` | Agent 90일 만료 감사 정리 전용 로그인(`ai_agent_audit_purger` 멤버) |
 | `AI_AGENT_JWT_ISSUER`, `AI_AGENT_JWT_JWK_SET_URI`(선택) | Agent의 OIDC 발급자 |
 | `AI_GATEWAY_BASE_URL`, `AI_AGENT_KAFKA_BOOTSTRAP_SERVERS`, `AI_AGENT_KAFKA_ENABLED` | Gateway 주소, Kafka |
 
@@ -52,4 +58,4 @@ Java 25, PostgreSQL 18이 필요합니다. 먼저 인접한 `platform-common` �
 
 ## 검증
 
-Docker를 사용할 수 있는 환경에서 `./gradlew --no-daemon --max-workers=2 build`를 실행하면 PostgreSQL 통합 테스트, ktlint, detekt, Kover 80% 검사를 실행합니다. 테스트는 JVM당 PostgreSQL 컨테이너 하나를 공유하며, `AI_TEST_JDBC_URL`과 `AI_TEST_JDBC_USER`를 지정하면 기존 DB를 사용합니다. 토큰은 테스트 프로세스 안의 임시 키로 서명합니다. CI에서는 Secret scan도 별도로 실행합니다.
+Docker를 사용할 수 있는 환경에서 `./gradlew --no-daemon --max-workers=2 build`를 실행하면 3개 분리 DB 계정(마이그레이션 소유자·최소 권한 앱 로그인·감사 정리 로그인)으로 PostgreSQL 통합 테스트, 기동 시 소유자 권한 차단 테스트, ktlint, detekt, Kover 80% 검사를 실행합니다. 테스트는 JVM당 PostgreSQL 컨테이너 하나를 공유하며, `AI_TEST_JDBC_URL`과 `AI_TEST_JDBC_USER`를 지정하면 기존 DB를 사용합니다. 토큰은 테스트 프로세스 안의 임시 키로 서명합니다. CI에서는 Secret scan도 별도로 실행합니다.
