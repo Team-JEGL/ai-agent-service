@@ -85,9 +85,27 @@ CREATE TABLE inference_audit (
 
 CREATE INDEX inference_audit_time_idx ON inference_audit (occurred_at);
 
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ai_gateway_audit_purger') THEN
+        CREATE ROLE ai_gateway_audit_purger NOLOGIN;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ai_gateway_app') THEN
+        CREATE ROLE ai_gateway_app NOLOGIN;
+    END IF;
+END
+$$;
+
+REVOKE ALL ON inference_audit FROM PUBLIC;
+GRANT SELECT, INSERT ON inference_audit TO ai_gateway_app;
+GRANT SELECT, DELETE ON inference_audit TO ai_gateway_audit_purger;
+REVOKE UPDATE, TRUNCATE ON inference_audit FROM ai_gateway_audit_purger;
+
 CREATE FUNCTION inference_audit_append_only() RETURNS trigger AS $$
 BEGIN
-    IF TG_OP = 'DELETE' AND current_setting('ai_gateway.audit_purge', true) = 'on' THEN
+    IF TG_OP = 'DELETE'
+        AND current_user = 'ai_gateway_audit_purger'
+        AND OLD.occurred_at < CURRENT_TIMESTAMP - INTERVAL '90 days' THEN
         RETURN OLD;
     END IF;
     RAISE EXCEPTION 'inference_audit is append-only';
@@ -97,3 +115,13 @@ $$ LANGUAGE plpgsql;
 CREATE TRIGGER inference_audit_append_only
     BEFORE UPDATE OR DELETE ON inference_audit
     FOR EACH ROW EXECUTE FUNCTION inference_audit_append_only();
+
+CREATE FUNCTION inference_audit_block_truncate() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'inference_audit cannot be truncated';
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER inference_audit_block_truncate
+    BEFORE TRUNCATE ON inference_audit
+    FOR EACH STATEMENT EXECUTE FUNCTION inference_audit_block_truncate();

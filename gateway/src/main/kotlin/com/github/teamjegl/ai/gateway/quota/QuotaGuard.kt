@@ -9,11 +9,13 @@ import java.time.ZoneOffset
 import java.time.temporal.ChronoUnit
 import java.util.UUID
 
-/** A held concurrency slot. Release it when the execution ends. */
+/** A held concurrency slot and its acquired rate-limit buckets. Release it when the execution ends. */
 data class Slot(
     val agentId: UUID,
     val slot: Int,
     val holder: UUID,
+    val window: Instant? = null,
+    val buckets: List<String> = emptyList(),
 )
 
 sealed interface QuotaDecision {
@@ -65,7 +67,13 @@ class QuotaGuard(
             }
             taken += bucket
         }
-        return QuotaDecision.Granted(slot)
+        return QuotaDecision.Granted(slot.copy(window = window, buckets = taken.toList()))
+    }
+
+    /** Refunds acquired rate-limit increments when execution aborts before the provider starts. */
+    fun refund(slot: Slot) {
+        val window = slot.window ?: return
+        slot.buckets.forEach { decrement(it, window) }
     }
 
     fun release(slot: Slot) {

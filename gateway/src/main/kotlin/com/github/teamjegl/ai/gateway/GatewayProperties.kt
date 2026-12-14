@@ -43,7 +43,15 @@ data class GatewayProperties(
     /** D-V41-28 audit retention, 90 days. */
     data class Audit(
         val retention: Duration = Duration.ofDays(90),
-    )
+        val purge: Purge = Purge(),
+    ) {
+        /** Dedicated credentials allowed to assume the `ai_gateway_audit_purger` DB role. */
+        data class Purge(
+            val url: String = "",
+            val username: String = "",
+            val password: String = "",
+        )
+    }
 
     /** Agent task-context API used to check execution permission. */
     data class Agent(

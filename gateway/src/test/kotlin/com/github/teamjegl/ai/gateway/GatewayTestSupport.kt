@@ -20,14 +20,25 @@ import java.time.Clock
 import java.time.Duration
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.AbstractExecutorService
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 object GatewayTestProperties {
+    const val PURGE_TEST_USER = "ai_gateway_purge_test"
+    const val PURGE_TEST_PASSWORD = "purge-test-password"
+
     fun register(registry: DynamicPropertyRegistry) {
         registry.add("spring.datasource.url", TestDatabase::url)
         registry.add("spring.datasource.username", TestDatabase::user)
         registry.add("spring.datasource.password", TestDatabase::password)
+        registry.add("ai.gateway.audit.purge.username") { PURGE_TEST_USER }
+        registry.add("ai.gateway.audit.purge.password") { PURGE_TEST_PASSWORD }
         registry.add("ai.gateway.security.issuer", TestIssuer::issuer)
         registry.add("ai.gateway.security.jwk-set-uri", TestIssuer::jwks)
         registry.add("ai.gateway.limits.per-agent-per-minute") { 3 }
@@ -50,11 +61,70 @@ class TestTasks : TaskContextResolver {
         decisions[taskId] = { now -> TaskDecision.Allowed(TaskContext(taskId, agentId, featureKey, deadline?.let(now::plus))) }
     }
 
+    fun sequence(
+        taskId: UUID,
+        vararg steps: (Instant) -> TaskDecision,
+    ) {
+        val index = AtomicInteger()
+        decisions[taskId] = { now ->
+            val step = index.getAndIncrement().coerceAtMost(steps.lastIndex)
+            steps[step](now)
+        }
+    }
+
     override fun resolve(
         caller: com.github.teamjegl.ai.shared.Caller,
         taskId: UUID,
         featureKey: String,
     ): TaskDecision = decisions[taskId]?.invoke(clock.instant()) ?: TaskDecision.Denied("UNKNOWN_TASK")
+}
+
+/** Delegating virtual-thread executor that can hold queued tasks before start or reject submissions. */
+class ControllableExecutor : AbstractExecutorService() {
+    private val delegate = Executors.newVirtualThreadPerTaskExecutor()
+
+    val holdBeforeRun = AtomicReference<CountDownLatch?>()
+
+    @Volatile var rejectNext = false
+
+    fun reset() {
+        holdBeforeRun.set(null)
+        rejectNext = false
+    }
+
+    override fun execute(command: Runnable) {
+        if (rejectNext) {
+            rejectNext = false
+            throw RejectedExecutionException("scripted executor rejection")
+        }
+        val hold = holdBeforeRun.get()
+        if (hold == null) {
+            delegate.execute(command)
+        } else {
+            delegate.execute {
+                try {
+                    hold.await()
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return@execute
+                }
+                command.run()
+            }
+        }
+    }
+
+    override fun shutdown() = delegate.shutdown()
+
+    override fun shutdownNow(): MutableList<Runnable> = delegate.shutdownNow()
+
+    override fun isShutdown(): Boolean = delegate.isShutdown
+
+    override fun isTerminated(): Boolean = delegate.isTerminated
+
+    override fun awaitTermination(
+        timeout: Long,
+        unit: TimeUnit,
+    ): Boolean = delegate.awaitTermination(timeout, unit)
 }
 
 /**
@@ -120,4 +190,8 @@ class GatewayTestBeans {
     @Bean
     @Order(Ordered.HIGHEST_PRECEDENCE)
     fun scriptedProvider() = ScriptedProvider()
+
+    @Bean(destroyMethod = "close")
+    @Primary
+    fun controllableExecutor() = ControllableExecutor()
 }

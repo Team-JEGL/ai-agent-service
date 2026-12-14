@@ -37,5 +37,9 @@ ai:
       retention: 24h
     audit:
       retention: 90d
+      purge:
+        url: ${AI_GATEWAY_AUDIT_PURGE_DB_URL:}
+        username: ${AI_GATEWAY_AUDIT_PURGE_DB_USER:}
+        password: ${AI_GATEWAY_AUDIT_PURGE_DB_PASSWORD:}
     agent:
       base-url: ${AI_AGENT_BASE_URL:http://localhost:8081}

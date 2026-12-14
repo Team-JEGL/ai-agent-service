@@ -3,8 +3,10 @@ package com.github.teamjegl.ai.gateway
 import com.github.teamjegl.ai.gateway.audit.InferenceAudit
 import com.github.teamjegl.ai.gateway.inference.Maintenance
 import com.github.teamjegl.ai.gateway.provider.ProviderOutcome
+import com.github.teamjegl.ai.gateway.task.TaskContext
 import com.github.teamjegl.ai.gateway.task.TaskDecision
 import com.github.teamjegl.ai.shared.TestClock
+import com.github.teamjegl.ai.shared.TestDatabase
 import com.github.teamjegl.ai.shared.TestIssuer
 import com.github.teamjegl.common.core.UuidV7Generator
 import com.networknt.schema.SchemaRegistry
@@ -18,8 +20,11 @@ import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.test.web.server.LocalServerPort
 import org.springframework.context.annotation.Import
 import org.springframework.jdbc.core.simple.JdbcClient
+import org.springframework.jdbc.datasource.DataSourceTransactionManager
+import org.springframework.jdbc.datasource.DriverManagerDataSource
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
+import org.springframework.transaction.support.TransactionTemplate
 import tools.jackson.databind.JsonNode
 import tools.jackson.databind.ObjectMapper
 import java.io.File
@@ -29,6 +34,8 @@ import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Duration
 import java.time.Instant
+import java.time.OffsetDateTime
+import java.time.ZoneOffset
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
@@ -47,6 +54,7 @@ class InferenceApiTest
         private val mapper: ObjectMapper,
         private val audit: InferenceAudit,
         private val maintenance: Maintenance,
+        private val executor: ControllableExecutor,
         @LocalServerPort private val port: Int,
     ) {
         private val ids = UuidV7Generator()
@@ -56,6 +64,7 @@ class InferenceApiTest
         @BeforeEach
         fun reset() {
             provider.reset()
+            executor.reset()
             clock.now = Instant.parse("2026-12-14T00:00:10Z")
         }
 
@@ -325,20 +334,206 @@ class InferenceApiTest
         }
 
         @Test
-        fun `audit rows are append-only and purged after the 90 day retention`() {
-            val task = task(ids.next())
-            call(body(task))
-            assertThatThrownBy { db.sql("UPDATE inference_audit SET outcome = 'X'").update() }
-                .hasMessageContaining("append-only")
-            assertThatThrownBy { db.sql("DELETE FROM inference_audit").update() }
-                .hasMessageContaining("append-only")
+        fun `audit table enforces role separation, 90-day delete boundary and blocks truncate`() {
+            provisionAuditTestRoles()
+            val dbNow =
+                db
+                    .sql("SELECT CURRENT_TIMESTAMP")
+                    .query(OffsetDateTime::class.java)
+                    .single()
+                    .toInstant()
+            val recentTask = task(ids.next())
+            clock.now = dbNow.minus(Duration.ofDays(89))
+            assertThat(call(body(recentTask)).statusCode()).isEqualTo(200)
+            val recentId = auditRows(recentTask).single()["id"] as UUID
 
-            clock.advance(Duration.ofDays(89))
-            audit.purge()
-            assertThat(auditRows(task)).hasSize(1)
-            clock.advance(Duration.ofDays(2))
-            audit.purge()
-            assertThat(auditRows(task)).isEmpty()
+            val expiredTask = task(ids.next())
+            clock.now = dbNow.minus(Duration.ofDays(91))
+            assertThat(call(body(expiredTask)).statusCode()).isEqualTo(200)
+            val expiredId = auditRows(expiredTask).single()["id"] as UUID
+            clock.now = dbNow
+
+            assertUnconfiguredPurgeFailsClosed(expiredTask)
+            assertAppRoleAuditPermissions(dbNow, expiredId)
+            assertOwnerRoleAuditPermissions(expiredId)
+            assertPurgerRoleAuditPermissions(recentId, expiredId, recentTask, expiredTask)
+        }
+
+        @Test
+        fun `kill switch engaged before provider invocation blocks call, releases key and refunds quota`() {
+            val agent = ids.next()
+            val blocked = ids.next()
+            val key = ids.next()
+            tasks.sequence(
+                blocked,
+                { now -> permitContext(blocked, agent, now) },
+                { TaskDecision.Denied("TASK_NOT_PERMITTED") },
+            )
+
+            assertProblem(call(body(blocked), key), 403, "AUTH_FORBIDDEN")
+            assertThat(provider.calls.get()).isZero()
+            assertThat(idempotencyRow(key)).isNull()
+            assertThat(auditRows(blocked).single())
+                .containsEntry("outcome", "POLICY_REJECTED")
+                .containsEntry("reason_code", "TASK_NOT_PERMITTED")
+            // Quota was refunded, so the full per-agent-per-minute allowance (3) remains available.
+            repeat(3) { assertThat(call(body(task(agent))).statusCode()).isEqualTo(200) }
+        }
+
+        @Test
+        fun `activity period expiry and permit expiry before provider invocation block execution`() {
+            val agent = ids.next()
+            val endedTask = ids.next()
+            val endedKey = ids.next()
+            tasks.sequence(
+                endedTask,
+                { now -> permitContext(endedTask, agent, now) },
+                { now -> permitContext(endedTask, agent, now, activeUntil = now) },
+            )
+            assertProblem(call(body(endedTask), endedKey), 403, "AUTH_FORBIDDEN")
+            assertThat(provider.calls.get()).isZero()
+            assertThat(idempotencyRow(endedKey)).isNull()
+            assertThat(auditRows(endedTask).single())
+                .containsEntry("outcome", "POLICY_REJECTED")
+                .containsEntry("reason_code", "ACTIVITY_PERIOD_ENDED")
+
+            val expiredPermitTask = ids.next()
+            val expiredPermitKey = ids.next()
+            tasks.sequence(
+                expiredPermitTask,
+                { now -> permitContext(expiredPermitTask, agent, now) },
+                { now -> permitContext(expiredPermitTask, agent, now, permitExpiresAt = now) },
+            )
+            assertProblem(call(body(expiredPermitTask), expiredPermitKey), 403, "AUTH_FORBIDDEN")
+            assertThat(provider.calls.get()).isZero()
+            assertThat(idempotencyRow(expiredPermitKey)).isNull()
+            assertThat(auditRows(expiredPermitTask).single())
+                .containsEntry("outcome", "POLICY_REJECTED")
+                .containsEntry("reason_code", "PERMIT_EXPIRED")
+        }
+
+        @Test
+        fun `agent version or kill switch generation change before provider invocation blocks execution`() {
+            val agent = ids.next()
+            listOf(
+                { id: UUID, now: Instant -> permitContext(id, agent, now, agentVersion = 2L) },
+                { id: UUID, now: Instant -> permitContext(id, agent, now, agentKillSwitchGeneration = 1L) },
+                { id: UUID, now: Instant -> permitContext(id, agent, now, globalKillSwitchGeneration = 1L) },
+                { id: UUID, now: Instant -> permitContext(id, ids.next(), now) },
+            ).forEach { mutated ->
+                val taskId = ids.next()
+                val key = ids.next()
+                tasks.sequence(
+                    taskId,
+                    { now -> permitContext(taskId, agent, now) },
+                    { now -> mutated(taskId, now) },
+                )
+                assertProblem(call(body(taskId), key), 403, "AUTH_FORBIDDEN")
+                assertThat(idempotencyRow(key)).isNull()
+                assertThat(auditRows(taskId).single())
+                    .containsEntry("outcome", "POLICY_REJECTED")
+                    .containsEntry("reason_code", "POLICY_CHANGED_BEFORE_EXECUTION")
+            }
+            assertThat(provider.calls.get()).isZero()
+        }
+
+        @Test
+        fun `policy outage right before provider returns 503, releases key and retry succeeds`() {
+            val agent = ids.next()
+            val taskId = ids.next()
+            val key = ids.next()
+            tasks.sequence(
+                taskId,
+                { now -> permitContext(taskId, agent, now) },
+                { TaskDecision.Unavailable },
+            )
+
+            val failed = call(body(taskId), key)
+            assertProblem(failed, 503, "DEPENDENCY_UNAVAILABLE")
+            assertThat(failed.headers().firstValue("Retry-After").get()).isEqualTo("1")
+            assertThat(provider.calls.get()).isZero()
+            assertThat(idempotencyRow(key)).isNull()
+            assertThat(auditRows(taskId).single())
+                .containsEntry("outcome", "DEPENDENCY_UNAVAILABLE")
+                .containsEntry("reason_code", "EXECUTION_POLICY_UNAVAILABLE")
+
+            tasks.allow(taskId, agent)
+            assertThat(call(body(taskId), key).statusCode()).isEqualTo(200)
+            assertThat(provider.calls.get()).isEqualTo(1)
+        }
+
+        @Test
+        fun `activeUntil caps the provider execution deadline`() {
+            val agent = ids.next()
+            val taskId = ids.next()
+            tasks.decisions[taskId] = { now ->
+                permitContext(
+                    taskId,
+                    agent,
+                    now,
+                    deadline = now.plusSeconds(60),
+                    activeUntil = now.plusMillis(150),
+                )
+            }
+            provider.delay = Duration.ofMillis(450)
+            val timedOut = call(body(taskId))
+            assertProblem(timedOut, 504, "AI_INFERENCE_TIMEOUT")
+            awaitInterrupted()
+        }
+
+        @Test
+        fun `queued executor timeout before provider starts does not store 504 and retry succeeds`() {
+            val agent = ids.next()
+            val taskId = ids.next()
+            val key = ids.next()
+            tasks.allow(taskId, agent, deadline = Duration.ofMillis(100))
+            val hold = CountDownLatch(1)
+            executor.holdBeforeRun.set(hold)
+
+            try {
+                val timedOut = call(body(taskId), key)
+                assertProblem(timedOut, 504, "AI_INFERENCE_TIMEOUT")
+                assertThat(provider.calls.get()).isZero()
+                assertThat(idempotencyRow(key)).isNull()
+                assertThat(auditRows(taskId).single())
+                    .containsEntry("outcome", "TIMED_OUT")
+                    .containsEntry("reason_code", "TIMEOUT_BEFORE_PROVIDER_START")
+            } finally {
+                executor.holdBeforeRun.set(null)
+                hold.countDown()
+            }
+            assertThat(provider.calls.get()).isZero()
+
+            tasks.allow(taskId, agent)
+            assertThat(call(body(taskId), key).statusCode()).isEqualTo(200)
+            assertThat(provider.calls.get()).isEqualTo(1)
+        }
+
+        @Test
+        fun `executor rejection before provider starts returns 503 without storing and retry succeeds`() {
+            val agent = ids.next()
+            val taskId = task(agent)
+            val key = ids.next()
+            executor.rejectNext = true
+
+            val rejected = call(body(taskId), key)
+            assertProblem(rejected, 503, "DEPENDENCY_UNAVAILABLE")
+            assertThat(provider.calls.get()).isZero()
+            assertThat(idempotencyRow(key)).isNull()
+            assertThat(auditRows(taskId).single())
+                .containsEntry("outcome", "PROVIDER_UNAVAILABLE")
+                .containsEntry("reason_code", "PROVIDER_NOT_INVOKED")
+
+            assertThat(call(body(taskId), key).statusCode()).isEqualTo(200)
+            assertThat(provider.calls.get()).isEqualTo(1)
+        }
+
+        @Test
+        fun `metering and audit failures roll back idempotency completion on success and failure`() {
+            assertPersistenceRollback(failTable = "inference_attempt", providerFailure = null)
+            assertPersistenceRollback(failTable = "inference_audit", providerFailure = null)
+            assertPersistenceRollback(failTable = "inference_attempt", providerFailure = ProviderOutcome.Unavailable(invoked = true))
+            assertPersistenceRollback(failTable = "inference_audit", providerFailure = ProviderOutcome.Unavailable(invoked = true))
         }
 
         @Test
@@ -359,6 +554,209 @@ class InferenceApiTest
             val again = json(call(body(task), key))
             assertThat(again["inferenceId"]).isNotEqualTo(first["inferenceId"])
         }
+
+        private fun provisionAuditTestRoles() {
+            db
+                .sql(
+                    """
+                    DO $$
+                    BEGIN
+                        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ai_gateway_app_test') THEN
+                            CREATE ROLE ai_gateway_app_test LOGIN PASSWORD 'app-test-password'
+                                NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT;
+                        END IF;
+                        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${GatewayTestProperties.PURGE_TEST_USER}') THEN
+                            CREATE ROLE ${GatewayTestProperties.PURGE_TEST_USER}
+                                LOGIN PASSWORD '${GatewayTestProperties.PURGE_TEST_PASSWORD}'
+                                NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+                        END IF;
+                    END
+                    $$;
+                    """.trimIndent(),
+                ).update()
+            db.sql("GRANT ai_gateway_app TO ai_gateway_app_test").update()
+            db.sql("GRANT ai_gateway_audit_purger TO ${GatewayTestProperties.PURGE_TEST_USER}").update()
+        }
+
+        private fun assertUnconfiguredPurgeFailsClosed(expiredTask: UUID) {
+            val unconfigured =
+                InferenceAudit(
+                    db,
+                    clock,
+                    GatewayProperties(GatewayProperties.Security(issuer = "http://issuer.invalid")),
+                    TestDatabase.url,
+                )
+            assertThat(unconfigured.purge()).isZero()
+            assertThat(auditRows(expiredTask)).hasSize(1)
+        }
+
+        private fun assertAppRoleAuditPermissions(
+            dbNow: Instant,
+            expiredId: UUID,
+        ) {
+            val appJdbc = JdbcClient.create(DriverManagerDataSource(TestDatabase.url, "ai_gateway_app_test", "app-test-password"))
+            val insertedId = ids.next()
+            appJdbc
+                .sql(
+                    """
+                    INSERT INTO inference_audit (id, occurred_at, trace_id, outcome, http_status)
+                    VALUES (:id, :at, 'app-role-trace', 'SUCCEEDED', 200)
+                    """.trimIndent(),
+                ).param("id", insertedId)
+                .param("at", dbNow.atOffset(ZoneOffset.UTC))
+                .update()
+            assertThatThrownBy {
+                appJdbc.sql("UPDATE inference_audit SET outcome = 'X' WHERE id = :id").param("id", insertedId).update()
+            }.isInstanceOf(Exception::class.java)
+            assertThatThrownBy {
+                appJdbc.sql("DELETE FROM inference_audit WHERE id = :id").param("id", expiredId).update()
+            }.isInstanceOf(Exception::class.java)
+            assertThatThrownBy { appJdbc.sql("TRUNCATE inference_audit").update() }
+                .isInstanceOf(Exception::class.java)
+            assertThatThrownBy { appJdbc.sql("SET ROLE ai_gateway_audit_purger").update() }
+                .isInstanceOf(Exception::class.java)
+        }
+
+        private fun assertOwnerRoleAuditPermissions(expiredId: UUID) {
+            assertThatThrownBy {
+                db.sql("UPDATE inference_audit SET outcome = 'X' WHERE id = :id").param("id", expiredId).update()
+            }.hasMessageContaining("append-only")
+            assertThatThrownBy {
+                db.sql("DELETE FROM inference_audit WHERE id = :id").param("id", expiredId).update()
+            }.hasMessageContaining("append-only")
+            assertThatThrownBy { db.sql("TRUNCATE inference_audit").update() }
+                .hasMessageContaining("cannot be truncated")
+        }
+
+        private fun assertPurgerRoleAuditPermissions(
+            recentId: UUID,
+            expiredId: UUID,
+            recentTask: UUID,
+            expiredTask: UUID,
+        ) {
+            val purgeDs =
+                DriverManagerDataSource(
+                    TestDatabase.url,
+                    GatewayTestProperties.PURGE_TEST_USER,
+                    GatewayTestProperties.PURGE_TEST_PASSWORD,
+                )
+            val purgeTx = TransactionTemplate(DataSourceTransactionManager(purgeDs))
+            val purgeJdbc = JdbcClient.create(purgeDs)
+            assertThatThrownBy {
+                purgeTx.executeWithoutResult {
+                    purgeJdbc.sql("SET LOCAL ROLE ai_gateway_audit_purger").update()
+                    purgeJdbc.sql("UPDATE inference_audit SET outcome = 'X' WHERE id = :id").param("id", expiredId).update()
+                }
+            }.isInstanceOf(Exception::class.java)
+            assertThatThrownBy {
+                purgeTx.executeWithoutResult {
+                    purgeJdbc.sql("SET LOCAL ROLE ai_gateway_audit_purger").update()
+                    purgeJdbc.sql("TRUNCATE inference_audit").update()
+                }
+            }.isInstanceOf(Exception::class.java)
+            assertThatThrownBy {
+                purgeTx.executeWithoutResult {
+                    purgeJdbc.sql("SET LOCAL ROLE ai_gateway_audit_purger").update()
+                    purgeJdbc.sql("DELETE FROM inference_audit WHERE id = :id").param("id", recentId).update()
+                }
+            }.hasMessageContaining("append-only")
+
+            assertThat(audit.purge()).isGreaterThanOrEqualTo(1)
+            assertThat(auditRows(expiredTask)).isEmpty()
+            assertThat(auditRows(recentTask)).hasSize(1)
+        }
+
+        @Suppress("LongParameterList")
+        private fun permitContext(
+            taskId: UUID,
+            agentId: UUID,
+            now: Instant,
+            deadline: Instant? = now.plusSeconds(300),
+            activeUntil: Instant? = now.plusSeconds(600),
+            permitExpiresAt: Instant? = now.plusSeconds(10),
+            agentVersion: Long? = 1L,
+            agentKillSwitchGeneration: Long? = 0L,
+            globalKillSwitchGeneration: Long? = 0L,
+        ) = TaskDecision.Allowed(
+            TaskContext(
+                taskId = taskId,
+                agentId = agentId,
+                featureKey = "ai-agent.action",
+                deadline = deadline,
+                activeUntil = activeUntil,
+                permitExpiresAt = permitExpiresAt,
+                agentVersion = agentVersion,
+                agentKillSwitchGeneration = agentKillSwitchGeneration,
+                globalKillSwitchGeneration = globalKillSwitchGeneration,
+            ),
+        )
+
+        private fun assertPersistenceRollback(
+            failTable: String,
+            providerFailure: ProviderOutcome.Unavailable?,
+        ) {
+            provider.reset()
+            provider.failure = providerFailure
+            val taskId = task(ids.next())
+            val key = ids.next()
+            val suffix = taskId.toString().replace("-", "_")
+            val fnName = "fail_${failTable}_$suffix"
+            val trgName = "trg_$fnName"
+            val condition =
+                if (failTable == "inference_audit") {
+                    "NEW.task_id = '$taskId'::uuid AND NEW.outcome IN ('SUCCEEDED', 'PROVIDER_UNAVAILABLE', 'TIMED_OUT')"
+                } else {
+                    "NEW.task_id = '$taskId'::uuid"
+                }
+            db
+                .sql(
+                    """
+                    CREATE FUNCTION $fnName() RETURNS trigger AS $$
+                    BEGIN
+                        IF $condition THEN
+                            RAISE EXCEPTION 'simulated $failTable failure';
+                        END IF;
+                        RETURN NEW;
+                    END;
+                    $$ LANGUAGE plpgsql
+                    """.trimIndent(),
+                ).update()
+            db
+                .sql(
+                    """
+                    CREATE TRIGGER $trgName BEFORE INSERT ON $failTable
+                        FOR EACH ROW EXECUTE FUNCTION $fnName()
+                    """.trimIndent(),
+                ).update()
+            try {
+                val first = call(body(taskId), key)
+                assertProblem(first, 500, "INTERNAL_ERROR")
+                assertThat(provider.calls.get()).isEqualTo(1)
+                assertThat(attempts(taskId)).isZero()
+                assertThat(auditRows(taskId)).isEmpty()
+                val stored = idempotencyRow(key)
+                assertThat(stored)
+                    .isNotNull()
+                    .containsEntry("state", "IN_PROGRESS")
+                    .containsEntry("response_status", null)
+                    .containsEntry("response_body", null)
+            } finally {
+                db.sql("DROP TRIGGER IF EXISTS $trgName ON $failTable").update()
+                db.sql("DROP FUNCTION IF EXISTS $fnName()").update()
+            }
+
+            val retry = call(body(taskId), key)
+            assertProblem(retry, 409, "IDEMPOTENCY_REQUEST_IN_PROGRESS")
+            assertThat(provider.calls.get()).isEqualTo(1)
+        }
+
+        private fun idempotencyRow(key: UUID): Map<String, Any?>? =
+            db
+                .sql("SELECT state, response_status, response_body FROM inference_idempotency WHERE idempotency_key = :key")
+                .param("key", key)
+                .query()
+                .listOfRows()
+                .singleOrNull()
 
         private fun awaitInterrupted() {
             val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
