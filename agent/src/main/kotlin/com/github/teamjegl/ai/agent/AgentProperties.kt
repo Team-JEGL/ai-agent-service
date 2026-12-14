@@ -24,8 +24,18 @@ data class AgentProperties(
 
     data class Task(
         val ttl: Duration = Duration.ofMinutes(5),
-        val permitTtl: Duration = Duration.ofSeconds(10),
-    )
+        val permitTtl: Duration = Duration.ofSeconds(2),
+    ) {
+        init {
+            require(permitTtl > Duration.ZERO && permitTtl <= MAX_PERMIT_TTL) {
+                "permitTtl must be between 1ms and $MAX_PERMIT_TTL"
+            }
+        }
+
+        companion object {
+            val MAX_PERMIT_TTL: Duration = Duration.ofSeconds(5)
+        }
+    }
 
     /** Gateway client. Retry rules follow ai-gateway/README.md (503·504: at most 2 retries). */
     data class Gateway(

@@ -10,6 +10,8 @@ spring:
     password: ${AI_AGENT_DB_PASSWORD}
   flyway:
     locations: classpath:db/agent
+    user: ${AI_AGENT_MIGRATION_DB_USER}
+    password: ${AI_AGENT_MIGRATION_DB_PASSWORD}
   kafka:
     bootstrap-servers: ${AI_AGENT_KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
     producer:
@@ -45,7 +47,7 @@ ai:
       permit-callers: ai-gateway
     task:
       ttl: 5m
-      permit-ttl: 10s
+      permit-ttl: 2s
     audit:
       retention: 90d
       purge:

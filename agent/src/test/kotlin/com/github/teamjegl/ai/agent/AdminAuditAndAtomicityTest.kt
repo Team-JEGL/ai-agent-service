@@ -6,7 +6,6 @@ import com.github.teamjegl.ai.agent.lifecycle.AgentService
 import com.github.teamjegl.ai.agent.lifecycle.KillSwitchService
 import com.github.teamjegl.ai.agent.lifecycle.Registration
 import com.github.teamjegl.ai.shared.TestClock
-import com.github.teamjegl.ai.shared.TestDatabase
 import com.github.teamjegl.common.core.UuidV7Generator
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
@@ -43,11 +42,12 @@ class AdminAuditAndAtomicityTest
         private val admin = ids.next()
         private val approver = ids.next()
         private val releaser = ids.next()
+        private val accounts = AgentTestProperties.accounts()
+        private val migratorDb = AgentTestProperties.migratorJdbc()
 
         @BeforeEach
         fun setup() {
             clock.now = Instant.now()
-            ensureTestLoginRoles()
         }
 
         @AfterEach
@@ -127,9 +127,22 @@ class AdminAuditAndAtomicityTest
             val realNow = Instant.now()
             val row91d = insertAuditRow(realNow.minus(Duration.ofDays(91)), "OLD_91D")
 
-            // Default/owner role (not ai_agent_audit_purger): UPDATE, DELETE (>90d), TRUNCATE all fail.
+            // Table owner (ai_agent_migrator): UPDATE, DELETE (>90d), TRUNCATE all fail via DB triggers.
             assertThatThrownBy {
-                db.sql("UPDATE ai_admin_audit SET reason_code = 'TAMPERED' WHERE id = :id").param("id", row91d).update()
+                migratorDb.sql("UPDATE ai_admin_audit SET reason_code = 'TAMPERED' WHERE id = :id").param("id", row91d).update()
+            }.isInstanceOf(DataAccessException::class.java)
+            assertThatThrownBy {
+                migratorDb.sql("DELETE FROM ai_admin_audit WHERE id = :id").param("id", row91d).update()
+            }.isInstanceOf(DataAccessException::class.java)
+            assertThatThrownBy {
+                migratorDb.sql("TRUNCATE ai_admin_audit").update()
+            }.isInstanceOf(DataAccessException::class.java)
+
+            // Runtime app login (ai_agent_app_login): INSERT succeeds; UPDATE, DELETE (>90d), TRUNCATE, SET ROLE purger all fail.
+            val appInserted = ids.next()
+            assertThat(insertAuditRowVia(db, appInserted, realNow, "APP_INSERT")).isEqualTo(1)
+            assertThatThrownBy {
+                db.sql("UPDATE ai_admin_audit SET reason_code = 'X' WHERE id = :id").param("id", appInserted).update()
             }.isInstanceOf(DataAccessException::class.java)
             assertThatThrownBy {
                 db.sql("DELETE FROM ai_admin_audit WHERE id = :id").param("id", row91d).update()
@@ -137,23 +150,8 @@ class AdminAuditAndAtomicityTest
             assertThatThrownBy {
                 db.sql("TRUNCATE ai_admin_audit").update()
             }.isInstanceOf(DataAccessException::class.java)
-
-            // App role (ai_agent_app): INSERT succeeds; UPDATE, DELETE (>90d), TRUNCATE, SET ROLE purger all fail.
-            val appDs = DriverManagerDataSource(TestDatabase.url, APP_USER, APP_PASS)
-            val appJdbc = JdbcClient.create(appDs)
-            val appInserted = ids.next()
-            assertThat(insertAuditRowVia(appJdbc, appInserted, realNow, "APP_INSERT")).isEqualTo(1)
             assertThatThrownBy {
-                appJdbc.sql("UPDATE ai_admin_audit SET reason_code = 'X' WHERE id = :id").param("id", appInserted).update()
-            }.isInstanceOf(DataAccessException::class.java)
-            assertThatThrownBy {
-                appJdbc.sql("DELETE FROM ai_admin_audit WHERE id = :id").param("id", row91d).update()
-            }.isInstanceOf(DataAccessException::class.java)
-            assertThatThrownBy {
-                appJdbc.sql("TRUNCATE ai_admin_audit").update()
-            }.isInstanceOf(DataAccessException::class.java)
-            assertThatThrownBy {
-                appJdbc.sql("SET ROLE ai_agent_audit_purger").update()
+                db.sql("SET ROLE ai_agent_audit_purger").update()
             }.isInstanceOf(DataAccessException::class.java)
             assertThat(auditExists(appInserted)).isTrue()
         }
@@ -168,10 +166,16 @@ class AdminAuditAndAtomicityTest
             assertThat(audit.purge()).isZero()
             assertThat(auditExists(row91d)).isTrue()
 
-            // Dedicated purger role: UPDATE, TRUNCATE, and DELETE on <=90d (89d) all fail.
-            val purgerDs = DriverManagerDataSource(TestDatabase.url, PURGER_USER, PURGER_PASS)
+            // Dedicated purger role: INSERT, UPDATE, TRUNCATE, and DELETE on <=90d (89d) all fail.
+            val purgerDs = DriverManagerDataSource(accounts.url, accounts.purgerUser, accounts.purgerPassword)
             val purgerJdbc = JdbcClient.create(purgerDs)
             val purgerTx = TransactionTemplate(DataSourceTransactionManager(purgerDs))
+            assertThatThrownBy {
+                purgerTx.executeWithoutResult {
+                    purgerJdbc.sql("SET LOCAL ROLE ai_agent_audit_purger").update()
+                    insertAuditRowVia(purgerJdbc, ids.next(), realNow, "PURGER_INSERT")
+                }
+            }.isInstanceOf(DataAccessException::class.java)
             assertThatThrownBy {
                 purgerTx.executeWithoutResult {
                     purgerJdbc.sql("SET LOCAL ROLE ai_agent_audit_purger").update()
@@ -203,36 +207,22 @@ class AdminAuditAndAtomicityTest
                             audit =
                                 AgentProperties.Audit(
                                     retention = Duration.ofDays(90),
-                                    purge = AgentProperties.Audit.Purge(username = PURGER_USER, password = PURGER_PASS),
+                                    purge =
+                                        AgentProperties.Audit.Purge(
+                                            username = accounts.purgerUser,
+                                            password = accounts.purgerPassword,
+                                        ),
                                 ),
                         ),
-                    primaryUrl = TestDatabase.url,
+                    primaryUrl = accounts.url,
                 )
             assertThat(configuredPurger.purge()).isGreaterThanOrEqualTo(1)
             assertThat(auditExists(row91d)).isFalse()
             assertThat(auditExists(row89d)).isTrue()
         }
 
-        private fun ensureTestLoginRoles() {
-            db
-                .sql(
-                    """
-                    DO $$
-                    BEGIN
-                        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '$APP_USER') THEN
-                            CREATE ROLE $APP_USER LOGIN PASSWORD '$APP_PASS' NOSUPERUSER NOCREATEDB NOCREATEROLE IN ROLE ai_agent_app;
-                        END IF;
-                        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '$PURGER_USER') THEN
-                            CREATE ROLE $PURGER_USER LOGIN PASSWORD '$PURGER_PASS' NOSUPERUSER NOCREATEDB NOCREATEROLE IN ROLE ai_agent_audit_purger;
-                        END IF;
-                    END
-                    $$;
-                    """.trimIndent(),
-                ).update()
-        }
-
         private fun installAuditFailureTrigger() {
-            db
+            migratorDb
                 .sql(
                     """
                     CREATE OR REPLACE FUNCTION test_fail_admin_audit_insert() RETURNS trigger AS $$
@@ -242,7 +232,7 @@ class AdminAuditAndAtomicityTest
                     $$ LANGUAGE plpgsql;
                     """.trimIndent(),
                 ).update()
-            db
+            migratorDb
                 .sql(
                     """
                     CREATE TRIGGER test_fail_admin_audit_insert
@@ -253,8 +243,8 @@ class AdminAuditAndAtomicityTest
         }
 
         private fun dropAuditFailureTrigger() {
-            db.sql("DROP TRIGGER IF EXISTS test_fail_admin_audit_insert ON ai_admin_audit").update()
-            db.sql("DROP FUNCTION IF EXISTS test_fail_admin_audit_insert()").update()
+            migratorDb.sql("DROP TRIGGER IF EXISTS test_fail_admin_audit_insert ON ai_admin_audit").update()
+            migratorDb.sql("DROP FUNCTION IF EXISTS test_fail_admin_audit_insert()").update()
         }
 
         private fun insertAuditRow(
@@ -309,11 +299,6 @@ class AdminAuditAndAtomicityTest
                 .single()
 
         companion object {
-            private const val APP_USER = "test_agent_app_login"
-            private const val APP_PASS = "test_app_secret"
-            private const val PURGER_USER = "test_agent_purger_login"
-            private const val PURGER_PASS = "test_purger_secret"
-
             @JvmStatic
             @DynamicPropertySource
             fun properties(registry: DynamicPropertyRegistry) = AgentTestProperties.register(registry)
