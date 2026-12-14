@@ -55,6 +55,7 @@ class AgentService(
                 activeUntil = request.activeUntil,
                 killSwitchEngaged = false,
                 killSwitchReason = null,
+                killSwitchGeneration = 0,
                 version = 1,
                 createdAt = now,
                 updatedAt = now,
@@ -115,30 +116,6 @@ class AgentService(
             total += batch
         } while (batch == BATCH_SIZE)
         return total
-    }
-
-    @Transactional
-    fun setKillSwitch(
-        id: UUID,
-        engaged: Boolean,
-        reason: String?,
-        admin: UUID,
-    ): Agent {
-        val switch = KillSwitch(engaged, reason.takeIf { engaged }, admin, clock.instant())
-        if (!store.setAgentKillSwitch(id, switch)) throw AgentProblem.notFound()
-        return get(id)
-    }
-
-    fun globalKillSwitch(): KillSwitch = store.globalKillSwitch()
-
-    @Transactional
-    fun setGlobalKillSwitch(
-        engaged: Boolean,
-        reason: String?,
-        admin: UUID,
-    ): KillSwitch {
-        store.setGlobalKillSwitch(KillSwitch(engaged, reason.takeIf { engaged }, admin, clock.instant()))
-        return store.globalKillSwitch()
     }
 
     private companion object {
