@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:team-jegl:contracts:ai-agent-service:event:ai.agent.created.v1",
+  "title": "ai.agent.created.v1",
+  "description": "AI 에이전트 생성. 실제 사용자와 프로필 연결이 끝난 설정의 최초 버전(data.version = 1).",
+  "x-topic": "ai.agent.events",
+  "x-producer": "ai-agent-service",
+  "x-partition-key": "/data/agentId",
+  "x-status": "DRAFT — AI_AGENT_GATEWAY_MOCK_DESIGN §4 초안 타입",
+  "x-envelope-note": "platform-common CloudEvent 봉투의 source/type 허용 목록에 ai 이름공간이 없다. 봉투 스키마 버전과 source/type 등록이 승인되기 전에는 발행하지 않는다(ai.agent.kafka.enabled=false). 아래 봉투 필드는 봉투 1.1.0 규칙을 따른다.",
+  "type": "object",
+  "required": [
+    "specversion",
+    "id",
+    "source",
+    "type",
+    "subject",
+    "time",
+    "datacontenttype",
+    "dataschema",
+    "partitionkey",
+    "correlationid",
+    "data"
+  ],
+  "properties": {
+    "specversion": {
+      "const": "1.0"
+    },
+    "id": {
+      "$ref": "#/$defs/uuidV7"
+    },
+    "source": {
+      "const": "/ai-agent-service"
+    },
+    "type": {
+      "const": "ai.agent.created.v1"
+    },
+    "subject": {
+      "type": "string",
+      "pattern": "^agent/[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "time": {
+      "$ref": "#/$defs/instant"
+    },
+    "datacontenttype": {
+      "const": "application/json"
+    },
+    "dataschema": {
+      "const": "urn:team-jegl:contracts:ai-agent-service:event:ai.agent.created.v1"
+    },
+    "partitionkey": {
+      "$ref": "#/$defs/uuidV7"
+    },
+    "correlationid": {
+      "$ref": "#/$defs/uuidV7"
+    },
+    "causationid": {
+      "$ref": "#/$defs/uuidV7"
+    },
+    "traceparent": {
+      "type": "string",
+      "pattern": "^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$"
+    },
+    "data": {
+      "type": "object",
+      "required": [
+        "agentId",
+        "userId",
+        "status",
+        "configVersion",
+        "activeFrom",
+        "activeUntil",
+        "version",
+        "createdAt"
+      ],
+      "properties": {
+        "agentId": {
+          "$ref": "#/$defs/uuidV7"
+        },
+        "userId": {
+          "$ref": "#/$defs/uuidV7"
+        },
+        "status": {
+          "const": "ACTIVE"
+        },
+        "configVersion": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "activeFrom": {
+          "$ref": "#/$defs/instant"
+        },
+        "activeUntil": {
+          "$ref": "#/$defs/instant"
+        },
+        "version": {
+          "const": 1
+        },
+        "createdAt": {
+          "$ref": "#/$defs/instant"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "uuidV7": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "instant": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    }
+  }
+}

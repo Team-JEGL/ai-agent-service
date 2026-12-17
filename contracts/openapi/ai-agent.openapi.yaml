@@ -1,0 +1,338 @@
+# 초안: ai-agent-service 1차(Mock) 관리자·내부 API. 상위 계약 저장소(ai-team)에 아직 없는 서비스 자체 초안이다.
+openapi: 3.1.0
+info:
+  title: ai-agent-service Admin and Internal API
+  version: 0.1.0-draft
+  description: |
+    AI_AGENT_GATEWAY_MOCK_DESIGN §2·§4·§6, AI_MANAGEMENT_CENTER §2, D-V41-26~28, V41-C2.
+    관리자 경로는 ADMIN 역할과 이번 인증의 MFA(`amr=mfa`)를 요구하며 작업별 scope를 분리한다:
+    일반 관리·긴급 Kill Switch 중단·해제 요청은 `ai.agent:admin`, 해제 승인은 `ai.kill-switch:approve`,
+    해제 실행은 `ai.kill-switch:release`가 필요하다.
+    내부 경로는 Gateway 서비스 토큰(`ai.task:read`)만 허용한다.
+    오류는 공통 Problem(application/problem+json)이다.
+  x-pending-decision:
+    - SAS 서비스 토큰과 관리자 scope의 audience·scope 값 및 호출자 등록
+    - Auth·User 프로비저닝 연동(AMC-U1/U2)
+servers:
+  - url: https://ai-agent.platform.invalid
+paths:
+  /api/v1/admin/ai/agents:
+    post:
+      operationId: registerAiAgent
+      summary: 준비된 실제 사용자 ID로 AI 에이전트 등록(ACTIVE, version 1, ai.agent.created.v1)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AgentRegistration' }
+      responses:
+        '201': { $ref: '#/components/responses/Agent' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409':
+          description: AI_AGENT_ALREADY_EXISTS(같은 userId) 또는 AI_AGENT_PERIOD_ENDED
+          content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+  /api/v1/admin/ai/agents/{agentId}:
+    get:
+      operationId: getAiAgent
+      parameters: [ { $ref: '#/components/parameters/AgentId' } ]
+      responses:
+        '200': { $ref: '#/components/responses/Agent' }
+        '404': { $ref: '#/components/responses/Problem' }
+  /api/v1/admin/ai/agents/{agentId}/activity-period:
+    put:
+      operationId: extendAiAgentPeriod
+      summary: 승인된 새 설정 버전으로 활동 기간 연장. offline이고 현재 시각이 새 구간에 속하면 재활성화(ai.agent.reactivated.v1)
+      parameters: [ { $ref: '#/components/parameters/AgentId' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AgentExtension' }
+      responses:
+        '200': { $ref: '#/components/responses/Agent' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409':
+          description: AI_AGENT_CONFIG_VERSION_STALE
+          content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+  /api/v1/admin/ai/agents/{agentId}/kill-switch:
+    put:
+      operationId: setAiAgentKillSwitch
+      summary: 에이전트별 Kill Switch 중단(`ai.agent:admin`) 또는 승인된 해제 실행(`ai.kill-switch:release`)
+      parameters: [ { $ref: '#/components/parameters/AgentId' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/KillSwitchChange' }
+      responses:
+        '200': { $ref: '#/components/responses/Agent' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409':
+          description: KILL_SWITCH_NOT_ENGAGED 또는 KILL_SWITCH_APPROVAL_INVALID
+          content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+  /api/v1/admin/ai/agents/{agentId}/kill-switch/release-requests:
+    post:
+      operationId: requestAiAgentKillSwitchRelease
+      summary: 에이전트별 Kill Switch 해제 요청 생성(`ai.agent:admin`). 현재 중단 세대에 귀속된다
+      parameters: [ { $ref: '#/components/parameters/AgentId' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/KillSwitchReleaseRequest' }
+      responses:
+        '201': { $ref: '#/components/responses/KillSwitchReleaseApproval' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409':
+          description: KILL_SWITCH_NOT_ENGAGED
+          content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+  /api/v1/admin/ai/kill-switch:
+    get:
+      operationId: getAiKillSwitch
+      responses:
+        '200':
+          description: 전역 Kill Switch
+          content: { application/json: { schema: { $ref: '#/components/schemas/KillSwitch' } } }
+    put:
+      operationId: setAiKillSwitch
+      summary: 전역 Kill Switch 중단(`ai.agent:admin`) 또는 승인된 해제 실행(`ai.kill-switch:release`)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/KillSwitchChange' }
+      responses:
+        '200':
+          description: 변경 후 상태
+          content: { application/json: { schema: { $ref: '#/components/schemas/KillSwitch' } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409':
+          description: KILL_SWITCH_NOT_ENGAGED 또는 KILL_SWITCH_APPROVAL_INVALID
+          content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+  /api/v1/admin/ai/kill-switch/release-requests:
+    post:
+      operationId: requestAiKillSwitchRelease
+      summary: 전역 Kill Switch 해제 요청 생성(`ai.agent:admin`). 현재 중단 세대에 귀속된다
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/KillSwitchReleaseRequest' }
+      responses:
+        '201': { $ref: '#/components/responses/KillSwitchReleaseApproval' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409':
+          description: KILL_SWITCH_NOT_ENGAGED
+          content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+  /api/v1/admin/ai/kill-switch/release-requests/{approvalRef}/approve:
+    post:
+      operationId: approveAiKillSwitchRelease
+      summary: Kill Switch 해제 요청 승인(`ai.kill-switch:approve`). 요청자 자기 승인은 거부된다
+      parameters: [ { $ref: '#/components/parameters/ApprovalRef' } ]
+      responses:
+        '200': { $ref: '#/components/responses/KillSwitchReleaseApproval' }
+        '403':
+          description: AUTH_INSUFFICIENT_SCOPE, AUTH_MFA_REQUIRED 또는 KILL_SWITCH_SELF_APPROVAL_FORBIDDEN
+          content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409':
+          description: KILL_SWITCH_APPROVAL_INVALID
+          content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+  /api/v1/internal/ai/tasks/{taskId}/inference-permit:
+    get:
+      operationId: getAiInferencePermit
+      summary: Gateway의 실행 허가 및 펜스 검증 정보 확인. ACTIVE·활동 구간·Kill Switch·작업 기한·기능 키를 호출 시점에 확인
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/Uuid7' }
+        - name: featureKey
+          in: query
+          required: true
+          schema: { type: string, maxLength: 64 }
+      responses:
+        '200':
+          description: 허가
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/InferencePermit' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409':
+          description: AI_TASK_NOT_PERMITTED
+          content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+components:
+  parameters:
+    AgentId:
+      name: agentId
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/Uuid7' }
+    ApprovalRef:
+      name: approvalRef
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/Uuid7' }
+  responses:
+    Agent:
+      description: 에이전트
+      content: { application/json: { schema: { $ref: '#/components/schemas/Agent' } } }
+    KillSwitchReleaseApproval:
+      description: Kill Switch 해제 승인 레코드
+      content: { application/json: { schema: { $ref: '#/components/schemas/KillSwitchReleaseApproval' } } }
+    Problem:
+      description: 공통 Problem
+      content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+  schemas:
+    Uuid7:
+      type: string
+      pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$
+    Instant:
+      type: string
+      format: date-time
+      pattern: Z$
+    KillSwitchStopReasonCode:
+      type: string
+      enum:
+        - INCIDENT
+        - ABUSE_REPORT
+        - POLICY_VIOLATION
+        - COST_ANOMALY
+        - EMERGENCY_MAINTENANCE
+        - SECURITY_CONCERN
+    KillSwitchResumeReasonCode:
+      type: string
+      enum:
+        - INCIDENT_RESOLVED
+        - FALSE_POSITIVE
+        - MAINTENANCE_COMPLETE
+        - POLICY_UPDATED
+        - RISK_MITIGATED
+    AgentRegistration:
+      type: object
+      additionalProperties: false
+      required: [userId, configVersion, activeFrom, activeUntil]
+      properties:
+        userId: { $ref: '#/components/schemas/Uuid7' }
+        configVersion: { type: integer, minimum: 1 }
+        activeFrom: { $ref: '#/components/schemas/Instant' }
+        activeUntil: { $ref: '#/components/schemas/Instant', description: UTC 종료 제외 }
+    AgentExtension:
+      type: object
+      additionalProperties: false
+      required: [configVersion, activeUntil]
+      properties:
+        configVersion: { type: integer, minimum: 1, description: 현재보다 큰 승인 버전. 같은 값과 같은 기간은 재시도로 처리 }
+        activeUntil: { $ref: '#/components/schemas/Instant' }
+    KillSwitchChange:
+      type: object
+      additionalProperties: false
+      required: [engaged, reasonCode]
+      properties:
+        engaged: { type: boolean }
+        reasonCode:
+          oneOf:
+            - { $ref: '#/components/schemas/KillSwitchStopReasonCode' }
+            - { $ref: '#/components/schemas/KillSwitchResumeReasonCode' }
+        approvalRef:
+          description: engaged=false(해제) 시 필수인 승인 참조 UUID v7
+          oneOf:
+            - { $ref: '#/components/schemas/Uuid7' }
+            - { type: 'null' }
+    KillSwitchReleaseRequest:
+      type: object
+      additionalProperties: false
+      required: [reasonCode]
+      properties:
+        reasonCode: { $ref: '#/components/schemas/KillSwitchResumeReasonCode' }
+    KillSwitchReleaseApproval:
+      type: object
+      additionalProperties: false
+      required: [approvalRef, scopeType, agentId, generation, reasonCode, status, requestedBy, requestedAt, approvedBy, approvedAt]
+      properties:
+        approvalRef: { $ref: '#/components/schemas/Uuid7' }
+        scopeType: { enum: [GLOBAL, AGENT] }
+        agentId:
+          oneOf:
+            - { $ref: '#/components/schemas/Uuid7' }
+            - { type: 'null' }
+        generation: { type: integer, minimum: 1 }
+        reasonCode: { $ref: '#/components/schemas/KillSwitchResumeReasonCode' }
+        status: { enum: [PENDING, APPROVED, CONSUMED, REVOKED] }
+        requestedBy: { $ref: '#/components/schemas/Uuid7' }
+        requestedAt: { $ref: '#/components/schemas/Instant' }
+        approvedBy:
+          oneOf:
+            - { $ref: '#/components/schemas/Uuid7' }
+            - { type: 'null' }
+        approvedAt:
+          oneOf:
+            - { $ref: '#/components/schemas/Instant' }
+            - { type: 'null' }
+    KillSwitch:
+      type: object
+      required: [engaged, reasonCode, generation, changedAt]
+      properties:
+        engaged: { type: boolean }
+        reasonCode: { type: [string, 'null'] }
+        generation: { type: integer, minimum: 0 }
+        changedAt: { type: [string, 'null'], format: date-time }
+    InferencePermit:
+      type: object
+      additionalProperties: false
+      description: |
+        Gateway 실행 직전 펜스 검증에 사용하는 단기 실행 허가.
+        9개 필드는 모두 필수(non-null)이며, `permitExpiresAt`의 TTL은 기본 2초·최대 5초 상한으로 제한된다(호출 시점 + permitTtl과 유효 기한 중 빠른 시각).
+      required:
+        - taskId
+        - agentId
+        - featureKey
+        - deadline
+        - activeUntil
+        - permitExpiresAt
+        - agentVersion
+        - agentKillSwitchGeneration
+        - globalKillSwitchGeneration
+      properties:
+        taskId: { $ref: '#/components/schemas/Uuid7' }
+        agentId: { $ref: '#/components/schemas/Uuid7' }
+        featureKey: { type: string }
+        deadline: { $ref: '#/components/schemas/Instant' }
+        activeUntil: { $ref: '#/components/schemas/Instant' }
+        permitExpiresAt:
+          $ref: '#/components/schemas/Instant'
+          description: '단기 허가 만료 시각(기본 TTL 2초, 최대 상한 5초; deadline·activeUntil 초과 불가)'
+        agentVersion: { type: integer, minimum: 1 }
+        agentKillSwitchGeneration: { type: integer, minimum: 0 }
+        globalKillSwitchGeneration: { type: integer, minimum: 0 }
+    Agent:
+      type: object
+      additionalProperties: false
+      required: [agentId, userId, status, configVersion, activeFrom, activeUntil, killSwitch, version]
+      properties:
+        agentId: { $ref: '#/components/schemas/Uuid7' }
+        userId: { $ref: '#/components/schemas/Uuid7' }
+        status: { enum: [ACTIVE, OFFLINE] }
+        configVersion: { type: integer, minimum: 1 }
+        activeFrom: { $ref: '#/components/schemas/Instant' }
+        activeUntil: { $ref: '#/components/schemas/Instant' }
+        killSwitch:
+          type: object
+          required: [engaged, reasonCode, generation]
+          properties:
+            engaged: { type: boolean }
+            reasonCode: { type: [string, 'null'] }
+            generation: { type: integer, minimum: 0 }
+        version: { type: integer, minimum: 1 }
+    Problem:
+      type: object
+      required: [type, title, status, instance, code, traceId]

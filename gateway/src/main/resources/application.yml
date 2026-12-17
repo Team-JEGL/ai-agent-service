@@ -1,0 +1,47 @@
+server:
+  port: ${AI_GATEWAY_PORT:8080}
+
+spring:
+  application:
+    name: ai-gateway
+  datasource:
+    url: ${AI_GATEWAY_DB_URL}
+    username: ${AI_GATEWAY_DB_USER}
+    password: ${AI_GATEWAY_DB_PASSWORD}
+  flyway:
+    locations: classpath:db/gateway
+    user: ${AI_GATEWAY_MIGRATION_DB_USER}
+    password: ${AI_GATEWAY_MIGRATION_DB_PASSWORD}
+  mvc:
+    formcontent:
+      filter:
+        enabled: false
+    problemdetails:
+      enabled: true
+
+ai:
+  gateway:
+    security:
+      issuer: ${AI_GATEWAY_JWT_ISSUER}
+      jwk-set-uri: ${AI_GATEWAY_JWT_JWK_SET_URI:}
+      # Placeholders until the SAS registration contract fixes the Gateway audience and scope.
+      audience: ai-gateway
+      scope: ai.inference:invoke
+      callers: ai-agent-service
+    inference:
+      timeout: 10s
+    limits:
+      concurrency-per-agent: 1
+      per-agent-per-minute: 6
+      per-caller-per-minute: 60
+      per-feature-per-minute: 60
+    idempotency:
+      retention: 24h
+    audit:
+      retention: 90d
+      purge:
+        url: ${AI_GATEWAY_AUDIT_PURGE_DB_URL:}
+        username: ${AI_GATEWAY_AUDIT_PURGE_DB_USER:}
+        password: ${AI_GATEWAY_AUDIT_PURGE_DB_PASSWORD:}
+    agent:
+      base-url: ${AI_AGENT_BASE_URL:http://localhost:8081}

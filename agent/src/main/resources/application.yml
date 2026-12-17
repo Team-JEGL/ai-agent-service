@@ -1,0 +1,59 @@
+server:
+  port: ${AI_AGENT_PORT:8081}
+
+spring:
+  application:
+    name: ai-agent-service
+  datasource:
+    url: ${AI_AGENT_DB_URL}
+    username: ${AI_AGENT_DB_USER}
+    password: ${AI_AGENT_DB_PASSWORD}
+  flyway:
+    locations: classpath:db/agent
+    user: ${AI_AGENT_MIGRATION_DB_USER}
+    password: ${AI_AGENT_MIGRATION_DB_PASSWORD}
+  kafka:
+    bootstrap-servers: ${AI_AGENT_KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    producer:
+      acks: all
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      properties:
+        enable.idempotence: true
+        delivery.timeout.ms: 10000
+        request.timeout.ms: 5000
+        max.block.ms: 5000
+  mvc:
+    formcontent:
+      filter:
+        enabled: false
+    problemdetails:
+      enabled: true
+
+ai:
+  agent:
+    # Publishing waits for the AI namespace in the CloudEvent envelope allow-list.
+    kafka:
+      enabled: ${AI_AGENT_KAFKA_ENABLED:false}
+    security:
+      issuer: ${AI_AGENT_JWT_ISSUER}
+      jwk-set-uri: ${AI_AGENT_JWT_JWK_SET_URI:}
+      # Placeholders until the SAS registration contract.
+      audience: ai-agent-service
+      admin-scope: ai.agent:admin
+      kill-switch-approve-scope: ai.kill-switch:approve
+      kill-switch-release-scope: ai.kill-switch:release
+      permit-scope: ai.task:read
+      permit-callers: ai-gateway
+    task:
+      ttl: 5m
+      permit-ttl: 2s
+    audit:
+      retention: 90d
+      purge:
+        url: ${AI_AGENT_AUDIT_PURGE_DB_URL:}
+        username: ${AI_AGENT_AUDIT_PURGE_DB_USER:}
+        password: ${AI_AGENT_AUDIT_PURGE_DB_PASSWORD:}
+    gateway:
+      base-url: ${AI_GATEWAY_BASE_URL:http://localhost:8080}
+      max-retries: 2
