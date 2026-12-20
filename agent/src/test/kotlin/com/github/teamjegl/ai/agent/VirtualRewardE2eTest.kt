@@ -208,6 +208,24 @@ class VirtualRewardE2eTest
         }
 
         @Test
+        fun `virtual grants for one occurrence stay isolated by recipient and effect slot on retry`() {
+            val agent = agents.register(Registration(ids.next(), 1, start, start + Duration.ofHours(2)))
+            val base = StructuredDecision(ids.next(), "quest-welcome", ids.next(), "slot-1", 0L)
+            val decisions = listOf(base, base.copy(recipientId = ids.next()), base.copy(effectSlot = "slot-2"))
+            val entries = decisions.associateWith { executeVirtualGrant(agent.id, it) }
+
+            assertThat(entries.values.map { it.id }).hasSize(3).doesNotHaveDuplicates()
+            entries.forEach { (decision, entry) ->
+                assertThat(entry.occurrenceId).isEqualTo(decision.occurrenceId)
+                assertThat(entry.recipientId).isEqualTo(decision.recipientId)
+                assertThat(entry.effectSlot).isEqualTo(decision.effectSlot)
+                assertThat(executeVirtualGrant(agent.id, decision)).isEqualTo(entry)
+                assertThat(ledgerCount(decision.occurrenceId, decision.recipientId, decision.effectSlot)).isEqualTo(1L)
+            }
+            assertThat(totalLedgerCount()).isEqualTo(3L)
+        }
+
+        @Test
         fun `non-zero amounts are rejected both in code and by the DB CHECK constraint`() {
             val agent = agents.register(Registration(ids.next(), 1, start, start + Duration.ofHours(1)))
             val occurrenceId = ids.next()
