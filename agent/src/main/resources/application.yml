@@ -8,6 +8,9 @@ spring:
     url: ${AI_AGENT_DB_URL}
     username: ${AI_AGENT_DB_USER}
     password: ${AI_AGENT_DB_PASSWORD}
+    hikari:
+      # Also the provisioning lease's allowance for a database wait (ai.agent.provisioning.db-wait).
+      connection-timeout: 30000
   flyway:
     locations: classpath:db/agent
     user: ${AI_AGENT_MIGRATION_DB_USER}
@@ -66,6 +69,9 @@ ai:
       retry-base: 10s
       retry-max: 10m
       forbidden-retry-limit: 3
+      # Lease allowances: the connection wait above, and the clock difference tolerated between instances (NTP).
+      db-wait: ${spring.datasource.hikari.connection-timeout}ms
+      clock-skew: 5s
     task:
       ttl: 5m
       permit-ttl: 2s
@@ -78,3 +84,5 @@ ai:
     gateway:
       base-url: ${AI_GATEWAY_BASE_URL:http://localhost:8080}
       max-retries: 2
+      timeout: 15s
+      max-response-bytes: 262144

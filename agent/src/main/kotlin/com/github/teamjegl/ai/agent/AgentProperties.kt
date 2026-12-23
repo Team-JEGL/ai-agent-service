@@ -41,14 +41,27 @@ data class AgentProperties(
         }
     }
 
-    /** Gateway client. Retry rules follow ai-gateway/README.md (503·504: at most 2 retries). */
+    /**
+     * Gateway client. Retry rules follow ai-gateway/README.md (503·504: at most 2 retries). [timeout] bounds each
+     * whole exchange including the response body, which is read up to [maxResponseBytes].
+     */
     data class Gateway(
         val baseUrl: String = "http://localhost:8080",
         val timeout: Duration = Duration.ofSeconds(15),
         val audience: String = "ai-gateway",
         val maxRetries: Int = 2,
         val keyRetention: Duration = Duration.ofHours(24),
-    )
+        val maxResponseBytes: Int = DEFAULT_MAX_RESPONSE_BYTES,
+    ) {
+        init {
+            require(timeout > Duration.ZERO && maxResponseBytes > 0 && maxRetries >= 0)
+        }
+
+        companion object {
+            /** Far above a 256-token Mock answer, small enough that a runaway body cannot exhaust memory. */
+            const val DEFAULT_MAX_RESPONSE_BYTES = 256 * 1024
+        }
+    }
 
     /** Append-only admin audit retention and dedicated purger datasource (D-V41-28). */
     data class Audit(
@@ -66,6 +79,11 @@ data class AgentProperties(
      * AMC-U1 AI user provisioning through auth-service and user-service internal APIs. Incomplete provisioning
      * is resumed with backoff between [retryBase] and [retryMax]. After [forbiddenRetryLimit] consecutive 403
      * answers a key is suspended: the resume worker skips it until an operator repeats the request.
+     *
+     * The row lease (see `AiUserProvisioner.rowLease`) also covers time outside the remote calls: [dbWait] is the
+     * longest wait for a database connection (bound to `spring.datasource.hikari.connection-timeout`), and
+     * [clockSkew] is the largest clock difference tolerated between instances, which compare each other's lease
+     * expiry against their own clocks (instances must run NTP; keep this above the alerting threshold for drift).
      */
     data class Provisioning(
         val authBaseUrl: String = "http://localhost:8082",
@@ -75,9 +93,12 @@ data class AgentProperties(
         val retryMax: Duration = Duration.ofMinutes(10),
         val batchSize: Int = 20,
         val forbiddenRetryLimit: Int = 3,
+        val dbWait: Duration = Duration.ofSeconds(30),
+        val clockSkew: Duration = Duration.ofSeconds(5),
     ) {
         init {
             require(retryBase > Duration.ZERO && retryMax >= retryBase && batchSize > 0 && forbiddenRetryLimit > 0)
+            require(!dbWait.isNegative && !clockSkew.isNegative)
         }
     }
 

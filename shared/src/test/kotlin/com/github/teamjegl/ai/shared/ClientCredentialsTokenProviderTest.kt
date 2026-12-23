@@ -1,5 +1,6 @@
 package com.github.teamjegl.ai.shared
 
+import com.nimbusds.jose.jwk.RSAKey
 import com.nimbusds.jose.jwk.gen.RSAKeyGenerator
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
@@ -17,6 +18,7 @@ import java.net.ServerSocket
 import java.net.URI
 import java.nio.file.Files
 import java.nio.file.Path
+import java.security.PrivateKey
 import java.time.Duration
 import java.time.Instant
 import java.util.concurrent.Callable
@@ -340,6 +342,43 @@ class ClientCredentialsTokenProviderTest {
 
         assertThatThrownBy { tokens.token("ai-gateway") }.isInstanceOf(ServiceTokenUnavailable::class.java)
         assertThat(endpoint.requests.get()).isZero()
+    }
+
+    @Test
+    fun `a client assertion that cannot be signed fails closed with a fixed code and starts the backoff`(output: CapturedOutput) {
+        // A private key the RSA signer refuses (as an HSM or keystore handle without signing support would).
+        val unusable =
+            object : PrivateKey {
+                override fun getAlgorithm() = "RSA"
+
+                override fun getFormat(): String? = null
+
+                override fun getEncoded(): ByteArray? = null
+            }
+        val key =
+            RSAKey
+                .Builder(endpoint.clientKey.toRSAPublicKey())
+                .privateKey(unusable)
+                .keyID(endpoint.clientKey.keyID)
+                .build()
+        val tokens =
+            ClientCredentialsTokenProvider(
+                clientId = CLIENT,
+                key = key,
+                tokenUri = URI.create(endpoint.tokenUri),
+                assertionAudience = TestIssuer.issuer + "/oauth2/token",
+                scopes = AI_AGENT_SCOPES,
+                clock = clock,
+                failureBackoff = Duration.ofSeconds(5),
+            )
+
+        assertThatThrownBy { tokens.token("ai-gateway") }.isInstanceOf(ServiceTokenUnavailable::class.java)
+        assertThatThrownBy { tokens.token("ai-gateway") }.isInstanceOf(ServiceTokenUnavailable::class.java)
+
+        // Nothing was sent, and only the fixed reason code is logged — not the signer's message about the key.
+        assertThat(endpoint.attempts.get()).isZero()
+        assertThat(output.all).contains("reason=CLIENT_ASSERTION_FAILED").doesNotContain("Invalid private RSA key")
+        assertThat(output.all.split("reason=CLIENT_ASSERTION_FAILED")).hasSize(2)
     }
 
     @Test

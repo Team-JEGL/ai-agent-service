@@ -3,6 +3,7 @@ package com.github.teamjegl.ai.shared
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.http.HttpClient
+import java.net.http.HttpHeaders
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.net.http.HttpTimeoutException
@@ -20,9 +21,12 @@ class BoundedResponse(
     val status: Int,
     val body: ByteArray,
     val tooLarge: Boolean,
+    val headers: HttpHeaders = NO_HEADERS,
 ) {
     override fun toString() = "BoundedResponse(status=$status, bytes=${body.size}, tooLarge=$tooLarge)"
 }
+
+private val NO_HEADERS: HttpHeaders = HttpHeaders.of(emptyMap()) { _, _ -> true }
 
 /**
  * Sends one request whose **whole** exchange — connect, headers and body — must finish within a deadline.
@@ -62,7 +66,7 @@ object BoundedHttp {
                 throw interrupted
             }
         val body = response.body()
-        return BoundedResponse(response.statusCode(), body, body.size > maxBytes)
+        return BoundedResponse(response.statusCode(), body, body.size > maxBytes, response.headers())
     }
 
     /** Collects at most `limit + 1` bytes, then cancels the rest of the body. */

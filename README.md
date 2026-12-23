@@ -50,8 +50,8 @@ Agent와 Gateway는 서로, 그리고 auth·user 내부 API를 호출할 때 aut
 - `private_key_jwt`(RFC 7523)로 클라이언트를 인증합니다. assertion의 `aud`는 항상 `<issuer>/oauth2/token`이고 수명은 1분입니다. 개인 RSA JWK(`kid` 필수, 2048비트 이상)는 비밀 저장소에서 파일로 마운트하고, 공개키만 등록된 `jwks-uri`에 게시합니다.
 - audience마다 토큰 하나를 캐시하고, 만료 60초 전(수명이 짧으면 수명의 절반 시점)에 갱신합니다. 같은 audience로 동시에 들어온 요청은 토큰 요청 한 번을 기다려 함께 씁니다(single-flight). 다른 audience끼리는 서로 막지 않습니다.
 - 닫힌 실패(fail-closed): 토큰 엔드포인트 오류, 응답 이상(2xx 외 상태, 64KiB 초과, `Bearer`가 아닌 형식, b64token이 아닌 값, `expires_in` 누락, 요청과 다른 scope), 응답 본문을 읽다 연결이 끊기거나 멈춘 경우, assertion 서명 실패이면 `ServiceTokenUnavailable`을 던지고 호출을 보내지 않습니다. 갱신에 실패해도 아직 5초 넘게 유효한 토큰은 계속 쓰고, 실패한 뒤에는 `failure-backoff`(기본 5초) 동안 엔드포인트에 다시 요청하지 않습니다.
-- `timeout`(기본 5초)은 연결부터 응답 본문을 다 읽을 때까지 토큰 요청 전체에 걸립니다. JDK `HttpRequest.timeout`은 응답 헤더까지만 적용되므로, 본문을 보내다 멈춘 엔드포인트가 audience 잠금을 쥔 채 호출자를 붙잡지 못하게 전체 기한을 따로 겁니다(`BoundedHttp`). auth·user 내부 API 호출도 같은 방식으로 `provisioning.timeout` 안에 본문까지 읽고, 본문은 64KiB까지만 읽습니다.
-- 리소스 서버가 401을 돌려주면 그 토큰을 캐시에서 지웁니다. 새 토큰은 지운 토큰을 발급한 지 `reissue-interval`(기본 30초)이 지나야 요청하고, 그 전에는 닫힌 상태로 실패합니다. 그래서 401이 계속되더라도 토큰 재발급은 audience마다 30초에 한 번을 넘지 않습니다. 키 교체처럼 오래된 토큰이 거부되는 경우에는 바로 재발급합니다.
+- `timeout`(기본 5초)은 연결부터 응답 본문을 다 읽을 때까지 토큰 요청 전체에 걸립니다. JDK `HttpRequest.timeout`은 응답 헤더까지만 적용되므로, 본문을 보내다 멈춘 엔드포인트가 audience 잠금을 쥔 채 호출자를 붙잡지 못하게 전체 기한을 따로 겁니다(`BoundedHttp`). auth·user 내부 API 호출도 같은 방식으로 `provisioning.timeout` 안에 본문까지 읽고, 본문은 64KiB까지만 읽습니다. Agent의 Gateway 추론 호출(`GatewayInferenceClient`)도 한 번 보낼 때마다 `gateway.timeout`(기본 15초, 실행 기한이 더 짧으면 남은 시간) 안에 본문까지 읽고, 본문은 `gateway.max-response-bytes`(기본 256KiB)까지만 읽습니다. 기한을 넘기면 응답 유실로 보고 같은 키로 재시도 규칙(503·504·유실만, 최대 2회)을 따르고, 상한을 넘긴 본문과 검증에 실패한 200 응답(UUIDv7 `inferenceId`·문자열 `output` 누락)은 해석하지 않고 `GATEWAY_RESPONSE_TOO_LARGE`·`GATEWAY_RESPONSE_INVALID` 실패로 돌려줍니다.
+- 리소스 서버가 401을 돌려주면 그 토큰을 캐시에서 지웁니다(프로비저닝의 403은 아래 [AMC-U1 프로비저닝](#amc-u1-프로비저닝) 규칙에 따라 정해진 시도에서만 지웁니다). 새 토큰은 지운 토큰을 발급한 지 `reissue-interval`(기본 30초)이 지나야 요청하고, 그 전에는 닫힌 상태로 실패합니다. 그래서 401이 계속되더라도 토큰 재발급은 audience마다 30초에 한 번을 넘지 않습니다. 키 교체처럼 오래된 토큰이 거부되는 경우에는 바로 재발급합니다.
 - 토큰, assertion, 응답 본문은 로그·예외 메시지·`toString`에 남기지 않습니다. 실패 로그에는 클라이언트, audience, 고정 사유 코드만 기록합니다. 리다이렉트는 따라가지 않습니다.
 - JWK 경로를 지정하지 않으면 기존처럼 모든 외부 호출이 닫힌 상태로 실패합니다(`ServiceTokenProvider.UNCONFIGURED`).
 
@@ -65,18 +65,33 @@ Agent와 Gateway는 서로, 그리고 auth·user 내부 API를 호출할 때 aut
 2. auth-service `POST /api/v1/internal/ai-accounts`(`provisioningKey` 멱등) → `accountId`를 저장합니다(`PROFILE_PENDING`).
 3. user-service `PUT /api/v1/internal/ai-profiles/{accountId}`(`approvedConfigVersion` 멱등) → 응답의 `ready=true`·`actorKind=AI`·버전을 확인하고 `READY`로 바꿉니다.
 
-원격 호출 동안 DB 트랜잭션을 잡지 않으며, 단계가 끝날 때마다 저장합니다. 동시 요청이 겹쳐도 두 원격 API가 멱등이고 상태 전이가 조건부라서 계정은 하나만 생깁니다.
+원격 호출 동안 DB 트랜잭션을 잡지 않으며, 단계가 끝날 때마다 저장합니다. 대신 키를 처리하는 쪽(관리자 요청이든 재개 작업이든)은 먼저 그 행의 **임대**(`lease_token`, `leased_until`)를 얻고, 원격 단계마다 직전에 임대를 연장하며, 모든 상태 저장은 임대를 아직 쥐고 있을 때만 성공합니다. 같은 키로 다시 요청해도 다른 쪽이 임대를 쥐고 있으면 원격 호출 없이 503 `AI_PROVISIONING_IN_PROGRESS`(`Retry-After` = 임대 만료까지)를 돌려줍니다. 따라서 같은 키가 동시에 두 번 처리되지 않습니다. 임대가 없으면 재시도 예정 시각이나 403 연속 횟수와 상관없이 바로 이어서 처리합니다.
 
 | 결과 | 분류 | 처리 |
 | --- | --- | --- |
 | 토큰 없음(`SERVICE_TOKEN_UNAVAILABLE`), 연결 실패·시간 초과(`*_UNREACHABLE`, `*_TIMEOUT`), 401, 404, 429, 5xx, 해석할 수 없는 응답 | 일시 실패 | 실패 코드와 다음 시도 시각(10초부터 두 배씩, 최대 10분)을 기록하고 503 `AI_PROVISIONING_INCOMPLETE`(`Retry-After`) |
-| 403 | 일시 실패, 상한 있음 | 같은 단계에서 403이 `forbidden-retry-limit`(기본 3)번 연달아 나오면 재개 작업이 더는 재시도하지 않습니다(`suspended=true`, 503 `AI_PROVISIONING_SUSPENDED`) |
+| 403 | 일시 실패, 상한 있음 | 같은 토큰으로 재시도합니다. 같은 단계에서 403이 `forbidden-retry-limit`(기본 3)번 연달아 나오면 재개 작업이 더는 재시도하지 않습니다(`suspended=true`, 503 `AI_PROVISIONING_SUSPENDED`) |
+| (같은 키를 다른 쪽이 처리 중) | 대기 | 원격 호출 없이 503 `AI_PROVISIONING_IN_PROGRESS`(`Retry-After`) |
 | 400, 409, 412, 422 | 확정 거부 | 키를 `FAILED`로 끝내고 실패한 단계를 `failedStep`에 남깁니다(409 `AI_PROVISIONING_REJECTED`) |
 
 - 404는 라우팅·프록시 설정 오류나 배포 누락에서도 나오므로 확정 거부로 보지 않습니다. 프로필 단계에서 404를 확정 거부로 처리하면 계정만 남기 때문입니다.
-- 403은 대부분 scope나 클라이언트 등록 오류라서 무한 재시도해도 풀리지 않습니다. 그렇다고 확정 실패로 끝내면 프로필 단계에서 계정만 남고, 설정을 고친 뒤에도 새 키로 계정을 하나 더 만들어야 합니다. 그래서 재시도에 상한을 두고, 상한에 이르면 키를 진행 중 상태로 멈춰 둡니다(suspended). 운영자가 설정을 고친 뒤 같은 요청을 다시 보내면 그 단계부터 이어서 처리합니다. 403을 받으면 토큰도 버려서, 고친 scope가 담긴 새 토큰을 받게 합니다(재발급 간격 30초 적용). 토큰을 얻지 못했거나 연결되지 않은 시도는 403 연속 횟수를 늘리지도 초기화하지도 않습니다.
+- 403은 대부분 scope나 클라이언트 등록 오류라서 무한 재시도해도 풀리지 않습니다. 그렇다고 확정 실패로 끝내면 프로필 단계에서 계정만 남고, 설정을 고친 뒤에도 새 키로 계정을 하나 더 만들어야 합니다. 그래서 재시도에 상한을 두고, 상한에 이르면 키를 진행 중 상태로 멈춰 둡니다(suspended). 운영자가 설정을 고친 뒤 같은 요청을 다시 보내면 그 단계부터 이어서 처리합니다. 토큰을 얻지 못했거나 연결되지 않은 시도는 403 연속 횟수를 늘리지도 초기화하지도 않습니다.
+- 403 한 번은 일시적일 수 있습니다(리소스 서버의 정책 캐시 갱신, 순차 배포 중). 토큰은 audience 단위로 공유되므로, 첫 403에 토큰을 버리면 같은 audience의 다른 키까지 재발급 간격(30초) 동안 `SERVICE_TOKEN_UNAVAILABLE`로 실패합니다. 그래서 첫 403에는 토큰을 유지한 채 백오프 뒤 재시도하고, **suspend 직전 마지막 자동 시도를 앞둔 403**(기본값이면 두 번째 403)부터 토큰을 버립니다. 그러면 마지막 자동 시도와 suspend 뒤 운영자의 재요청은 현재 클라이언트 등록(scope)으로 새로 발급한 토큰을 씁니다. 기본값 기준 흐름: 403(토큰 유지) → 10초 뒤 403(토큰 폐기) → 20초 뒤 새 토큰으로 마지막 시도 → 403이면 suspend.
 
-재개 작업(`ai.agent.provisioning.resume-delay-ms`, 기본 15초)은 한 번에 최대 `batch-size`(기본 20)행을 처리하되, **행을 하나씩** 임대합니다. 처리할 행 하나를 `FOR UPDATE SKIP LOCKED`로 골라 `next_attempt_at`을 임대 만료 시각으로 미루고, 그 행을 끝낸 다음에 다음 행을 임대합니다. 임대 기간은 한 행의 최악 처리 시간보다 깁니다: `(토큰 timeout × 2 + provisioning.timeout) × 2단계 + 30초`이며, 기본값으로 60초입니다(토큰 요청은 같은 audience의 다른 요청을 기다린 뒤 자기 요청을 보낼 수 있어 2배로 잡습니다). 계정 단계가 끝나도 임대는 유지되고, 관리자 요청으로 새로 만든 행도 같은 기간 동안 재개 작업이 가져가지 않습니다. 한 행이 실패해도(토큰을 못 얻은 경우 포함) 그 행만 일시 실패로 기록하고 다음 행을 계속 처리합니다. 따라서 여러 인스턴스가 동시에 돌아도 같은 행을 중복 처리하지 않습니다.
+재개 작업(`ai.agent.provisioning.resume-delay-ms`, 기본 15초)은 한 번에 최대 `batch-size`(기본 20)행을 처리하되, **행을 하나씩** 임대합니다. 재시도 시각이 지났고 아무도 임대하지 않은 행 하나를 `FOR UPDATE SKIP LOCKED`로 골라 임대하고, 그 행을 끝낸 다음에 다음 행을 임대합니다. 한 행이 실패해도(토큰을 못 얻은 경우 포함) 그 행만 일시 실패로 기록하고 다음 행을 계속 처리합니다. 결과를 기록하면 임대가 끝납니다. 예상하지 못한 오류(DB 등)가 나면 재개 작업은 같은 행을 곧바로 반복하지 않도록 임대가 만료될 때까지 기다리고, 관리자 요청은 운영자가 바로 다시 요청할 수 있게 임대를 반납합니다.
+
+임대 기간(`AiUserProvisioner.rowLease`)은 임대를 연장한 순간부터 그 단계의 결과를 기록할 때까지의 최악 시간을 덮습니다. 기본값으로 90초입니다.
+
+| 요소 | 값(기본) | 근거 |
+| --- | --- | --- |
+| 임대 연장 문장의 DB 연결 대기 | `provisioning.db-wait` = Hikari `connection-timeout`(30초) | 만료 시각은 문장을 실행하기 전에 계산하므로 연결을 기다린 만큼 임대가 줄어듭니다 |
+| 서비스 토큰 | `service-client.timeout` × 2(10초) | 같은 audience의 앞 요청 한 번을 기다린 뒤 자기 요청을 보낼 수 있습니다. 둘 다 `BoundedHttp` 전체 기한입니다 |
+| 원격 호출 | `provisioning.timeout`(5초) | 본문까지 포함한 전체 기한입니다 |
+| 결과 기록 문장의 DB 연결 대기 | `provisioning.db-wait`(30초) | |
+| 인스턴스 간 시계 차이 | `provisioning.clock-skew`(5초) | 다른 인스턴스는 자기 시계로 만료를 판단합니다. **모든 인스턴스는 NTP로 시계를 맞춰야 하며**, 시계 차이 알림 기준은 이 값보다 작아야 합니다 |
+| 여유 | 10초 | 문장 실행, GC 정지, 스케줄링 지연 |
+
+Hikari `connection-timeout`을 바꾸면 `provisioning.db-wait`도 같은 값을 따릅니다(`application.yml`에서 같은 설정을 참조). 계산을 넘겨 임대가 끝나더라도 저장 상태는 안전합니다. 다음 소유자가 임대를 가져가면 늦게 끝난 쪽의 기록은 거부되고(WARN `lease lost before the outcome was recorded`), 그쪽은 다음 단계를 진행하지 않습니다. 이때 생길 수 있는 일은 멱등한 원격 호출이 한 번 더 나가는 것뿐입니다.
 
 ### 계정만 남은 경우의 수동 정리
 
@@ -94,10 +109,11 @@ Agent와 Gateway는 서로, 그리고 auth·user 내부 API를 호출할 때 aut
 | --- | --- | --- |
 | ERROR `account has no profile` / `failed_step = 'PROFILE'` 행 | 1건 이상이면 즉시 | 프로필 없는 계정이 남았습니다. 위 수동 정리 절차를 따릅니다 |
 | ERROR `suspended after repeated 403` / 조회 결과 `suspended=true` | 1건 이상이면 즉시 | `svc-ai-agent`의 scope·클라이언트 등록(`auth.ai-account:provision`, `user.ai-profile:write`)을 확인하고 고친 뒤 같은 요청을 다시 보냅니다 |
-| WARN `Service token rejected by a resource server` | 같은 audience에서 5분 동안 3회 이상 | 리소스 서버가 토큰을 계속 거부합니다(발급자·audience·키 설정 불일치). 재발급은 30초에 한 번으로 제한되므로 그동안 호출은 닫힌 상태로 실패합니다 |
+| WARN `Service token rejected by a resource server` | 같은 audience에서 5분 동안 3회 이상 | 리소스 서버가 토큰을 계속 거부합니다(401: 발급자·audience·키 설정 불일치, 프로비저닝의 반복 403: scope 등록). 재발급은 30초에 한 번으로 제한되므로 그동안 호출은 닫힌 상태로 실패합니다 |
 | WARN `Service token request failed` | 같은 audience에서 5분 넘게 계속 | 토큰 엔드포인트 장애나 클라이언트 키 문제입니다. `reason`(`TOKEN_ENDPOINT_STATUS_*`, `TOKEN_ENDPOINT_TIMEOUT`, `TOKEN_ENDPOINT_UNREACHABLE`, `CLIENT_ASSERTION_FAILED` 등)을 봅니다 |
 | `ACCOUNT_PENDING`·`PROFILE_PENDING` 행의 `attempts` | 6 이상(약 10분 넘게 미완료) | 원격 서비스 장애나 라우팅 오류(`*_STATUS_404`)일 수 있습니다. `lastErrorCode`를 확인합니다 |
 | ERROR `AI user provisioning resume failed` | 1건 이상 | 예상하지 못한 오류(DB 등)입니다. 해당 행은 임대가 끝나면 다시 시도됩니다 |
+| WARN `lease lost before the outcome was recorded` | 1건 이상 | 한 단계가 임대 기간(기본 90초)보다 오래 걸렸습니다. DB 연결 대기, 인스턴스 시계 차이(NTP), GC 정지를 확인합니다. 상태는 안전하지만 원격 호출이 중복됐을 수 있습니다 |
 
 ## 실행
 

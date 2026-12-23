@@ -34,6 +34,8 @@ data class AiUserProvisioning(
     val forbiddenStreak: Int,
     val failedStep: ProvisioningStep?,
     val nextAttemptAt: Instant,
+    /** Until when a caller (resume worker or admin request) works on the row; null when nobody does. */
+    val leasedUntil: Instant?,
     val createdAt: Instant,
     val updatedAt: Instant,
     val readyAt: Instant?,
@@ -55,6 +57,9 @@ class ProvisioningProblem(
 
         /** A step could not complete now. Retrying with the same key resumes from the recorded step. */
         fun incomplete(retryAfterSeconds: Long) = ProvisioningProblem(503, "AI_PROVISIONING_INCOMPLETE", retryAfterSeconds)
+
+        /** Another caller is working on the same key right now. Retrying after `Retry-After` sees its outcome. */
+        fun inProgress(retryAfterSeconds: Long) = ProvisioningProblem(503, "AI_PROVISIONING_IN_PROGRESS", retryAfterSeconds)
 
         /**
          * The step keeps getting 403 (a scope or client registration problem). Automatic retries stopped; once
