@@ -57,7 +57,7 @@ class AgentApiTest
             TestIssuer.user(admin, "ai.kill-switch:approve", "ai-agent-service", roles = listOf("ADMIN"))
         private val releaserToken =
             TestIssuer.user(releaser, "ai.kill-switch:release", "ai-agent-service", roles = listOf("ADMIN"))
-        private val gatewayToken = TestIssuer.service("ai-gateway", "ai.task:read", "ai-agent-service")
+        private val gatewayToken = TestIssuer.service("svc-ai-gateway", "ai.task:read", "ai-agent-service")
         private val start = Instant.parse("2026-12-14T00:00:00Z")
 
         @BeforeEach
@@ -76,7 +76,7 @@ class AgentApiTest
 
         @Test
         fun `registration creates an active agent with version 1 and a created event`() {
-            val user = ids.next()
+            val user = AgentTestProperties.provisionedUser()
             val created = register(user, until = start + Duration.ofDays(1))
             assertThat(created.statusCode()).isEqualTo(201)
             val body = json(created)
@@ -94,7 +94,10 @@ class AgentApiTest
             assertThat(mapper.readTree(events[0].second)["data"]["version"].asLong()).isEqualTo(1)
 
             assertProblem(register(user, until = start + Duration.ofDays(1)), 409, "AI_AGENT_ALREADY_EXISTS")
-            assertProblem(register(ids.next(), from = start - Duration.ofHours(1), until = start), 409, "AI_AGENT_PERIOD_ENDED")
+            val ended = register(AgentTestProperties.provisionedUser(), from = start - Duration.ofHours(1), until = start)
+            assertProblem(ended, 409, "AI_AGENT_PERIOD_ENDED")
+            // AMC-U1: a user without a ready AI account and profile cannot become an agent.
+            assertProblem(register(ids.next(), until = start + Duration.ofDays(1)), 409, "AI_USER_NOT_PROVISIONED")
             assertProblem(send("GET", "/api/v1/admin/ai/agents/${ids.next()}"), 404, "RESOURCE_NOT_FOUND")
             assertProblem(send("GET", "/api/v1/admin/ai/agents/not-an-id"), 404, "RESOURCE_NOT_FOUND")
         }
@@ -117,7 +120,7 @@ class AgentApiTest
                 "/activeFrom:INVALID_FORMAT",
                 "/activeUntil:REQUIRED",
             )
-            val reversed = register(ids.next(), from = start, until = start.minusSeconds(1))
+            val reversed = register(AgentTestProperties.provisionedUser(), from = start, until = start.minusSeconds(1))
             assertProblem(reversed, 400, "VALIDATION_FAILED")
             assertProblem(send("POST", "/api/v1/admin/ai/agents", "[]"), 400, "VALIDATION_FAILED")
             assertProblem(send("POST", "/api/v1/admin/ai/agents", "{"), 400, "VALIDATION_FAILED")
@@ -125,7 +128,7 @@ class AgentApiTest
 
         @Test
         fun `expiry moves the agent offline once and an approved extension reactivates it`() {
-            val agentId = agentId(register(ids.next(), until = start + Duration.ofHours(1)))
+            val agentId = agentId(register(AgentTestProperties.provisionedUser(), until = start + Duration.ofHours(1)))
 
             clock.now = start + Duration.ofHours(1)
             assertThat(agents.expireDue()).isGreaterThanOrEqualTo(1)
@@ -161,7 +164,7 @@ class AgentApiTest
 
         @Test
         fun `an extension that does not cover now keeps the agent offline`() {
-            val agentId = agentId(register(ids.next(), until = start + Duration.ofHours(1)))
+            val agentId = agentId(register(AgentTestProperties.provisionedUser(), until = start + Duration.ofHours(1)))
             clock.now = start + Duration.ofHours(3)
             agents.expireDue()
             val later = json(extend(agentId, 2, start + Duration.ofHours(2)))
@@ -174,7 +177,7 @@ class AgentApiTest
         fun `inference permit returns all 9 fence fields and caps deadline by activeUntil`() {
             // Agent ends 30 seconds after start (20s after clock.now = start + 10s), before task's 5m TTL.
             val activeUntil = start.plusSeconds(30)
-            val agentId = UUID.fromString(agentId(register(ids.next(), until = activeUntil)))
+            val agentId = UUID.fromString(agentId(register(AgentTestProperties.provisionedUser(), until = activeUntil)))
             val task = tasks.open(agentId, "ai-agent.action")
             val permitResponse = permit(task.id, "ai-agent.action")
             assertThat(permitResponse.statusCode()).isEqualTo(200)
@@ -202,7 +205,7 @@ class AgentApiTest
 
         @Test
         fun `agent kill switch engage, two-person release approval, generation tracking and audit work`() {
-            val agentId = UUID.fromString(agentId(register(ids.next(), until = start + Duration.ofHours(1))))
+            val agentId = UUID.fromString(agentId(register(AgentTestProperties.provisionedUser(), until = start + Duration.ofHours(1))))
             val task = tasks.open(agentId, "ai-agent.action")
 
             // Engage agent kill switch (generation 0 -> 1) and verify idempotency on repeat engage.
@@ -263,7 +266,7 @@ class AgentApiTest
 
         @Test
         fun `global kill switch engage, two-person release approval and permit generation tracking work`() {
-            val agentId = UUID.fromString(agentId(register(ids.next(), until = start + Duration.ofHours(1))))
+            val agentId = UUID.fromString(agentId(register(AgentTestProperties.provisionedUser(), until = start + Duration.ofHours(1))))
             val task = tasks.open(agentId, "ai-agent.action")
             val initialGlobalGen = killSwitches.global().generation
 
@@ -341,7 +344,7 @@ class AgentApiTest
 
         @Test
         fun `kill switch enforces separate scopes and rejects release when not engaged`() {
-            val agentId = UUID.fromString(agentId(register(ids.next(), until = start + Duration.ofHours(2))))
+            val agentId = UUID.fromString(agentId(register(AgentTestProperties.provisionedUser(), until = start + Duration.ofHours(2))))
             val randomRef = ids.next()
 
             assertProblem(
@@ -424,8 +427,8 @@ class AgentApiTest
 
         @Test
         fun `kill switch release rejects pending, unknown, mismatched scope, agent, reason, consumed and revoked approvals`() {
-            val agentA = UUID.fromString(agentId(register(ids.next(), until = start + Duration.ofHours(2))))
-            val agentB = UUID.fromString(agentId(register(ids.next(), until = start + Duration.ofHours(2))))
+            val agentA = UUID.fromString(agentId(register(AgentTestProperties.provisionedUser(), until = start + Duration.ofHours(2))))
+            val agentB = UUID.fromString(agentId(register(AgentTestProperties.provisionedUser(), until = start + Duration.ofHours(2))))
             send("PUT", "/api/v1/admin/ai/kill-switch", """{"engaged":true,"reasonCode":"INCIDENT"}""")
             send("PUT", "/api/v1/admin/ai/agents/$agentA/kill-switch", """{"engaged":true,"reasonCode":"ABUSE_REPORT"}""")
             send("PUT", "/api/v1/admin/ai/agents/$agentB/kill-switch", """{"engaged":true,"reasonCode":"POLICY_VIOLATION"}""")
@@ -497,7 +500,7 @@ class AgentApiTest
 
         @Test
         fun `task deadlines and stopped agents block new tasks`() {
-            val agentId = UUID.fromString(agentId(register(ids.next(), until = start + Duration.ofDays(1))))
+            val agentId = UUID.fromString(agentId(register(AgentTestProperties.provisionedUser(), until = start + Duration.ofDays(1))))
             val task = tasks.open(agentId, "ai-agent.action")
             clock.advance(Duration.ofMinutes(5))
             assertProblem(permit(task.id, "ai-agent.action"), 409, "AI_TASK_NOT_PERMITTED")
@@ -517,7 +520,7 @@ class AgentApiTest
             assertProblem(send("PUT", path, """{"engaged":true,"reasonCode":"INCIDENT"}""", user), 403, "AUTH_FORBIDDEN")
             val noScope = TestIssuer.user(admin, "other", "ai-agent-service", roles = listOf("ADMIN"))
             assertProblem(send("GET", path, token = noScope), 403, "AUTH_INSUFFICIENT_SCOPE")
-            val service = TestIssuer.service("ai-gateway", "ai.agent:admin", "ai-agent-service")
+            val service = TestIssuer.service("svc-ai-gateway", "ai.agent:admin", "ai-agent-service")
             assertProblem(send("GET", path, token = service), 403, "AUTH_FORBIDDEN")
             assertThat(json(send("GET", path))["engaged"].asBoolean()).isFalse()
 

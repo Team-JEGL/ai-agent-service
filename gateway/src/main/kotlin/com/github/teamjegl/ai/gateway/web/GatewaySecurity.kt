@@ -4,6 +4,7 @@ import com.github.teamjegl.ai.gateway.GatewayProperties
 import com.github.teamjegl.ai.gateway.audit.AuditEntry
 import com.github.teamjegl.ai.gateway.audit.AuditOutcome
 import com.github.teamjegl.ai.gateway.audit.InferenceAudit
+import com.github.teamjegl.ai.shared.ClientCredentialsTokenProvider
 import com.github.teamjegl.ai.shared.PlatformTokens
 import com.github.teamjegl.ai.shared.Problems
 import com.github.teamjegl.ai.shared.ServiceTokenProvider
@@ -15,6 +16,7 @@ import org.springframework.http.HttpMethod
 import org.springframework.security.config.annotation.web.builders.HttpSecurity
 import org.springframework.security.oauth2.jwt.JwtDecoder
 import org.springframework.security.web.SecurityFilterChain
+import java.time.Clock
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
@@ -44,10 +46,11 @@ class GatewaySecurity(
                 it.anyRequest().denyAll()
             }.build()
 
-    /** Outbound service tokens are issued by auth-service, which is outside this phase: fail closed. */
+    /** SAS client_credentials tokens; without a configured client key every outbound call fails closed. */
     @Bean
     @ConditionalOnMissingBean
-    fun serviceTokens(): ServiceTokenProvider = ServiceTokenProvider.UNCONFIGURED
+    fun serviceTokens(clock: Clock): ServiceTokenProvider =
+        ClientCredentialsTokenProvider.from(properties.serviceClient, properties.security.issuer, clock)
 
     /** Provider calls run on virtual threads so a deadline can cancel them. */
     @Bean(destroyMethod = "close")

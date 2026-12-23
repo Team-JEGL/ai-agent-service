@@ -24,10 +24,21 @@ ai:
     security:
       issuer: ${AI_GATEWAY_JWT_ISSUER}
       jwk-set-uri: ${AI_GATEWAY_JWT_JWK_SET_URI:}
-      # Placeholders until the SAS registration contract fixes the Gateway audience and scope.
+      # Registered in auth-service (D-V41-42·43).
       audience: ai-gateway
       scope: ai.inference:invoke
-      callers: ai-agent-service
+      callers: svc-ai-agent
+    # Outbound SAS client (private_key_jwt + client_credentials). Without a JWK every outbound call fails closed.
+    service-client:
+      client-id: svc-ai-gateway
+      jwk: ${AI_GATEWAY_CLIENT_JWK_PATH:}
+      token-uri: ${AI_GATEWAY_TOKEN_URI:}
+      refresh-skew: 60s
+      timeout: 5s
+      failure-backoff: 5s
+      reissue-interval: 30s
+      scopes:
+        ai-agent-service: ai.task:read
     inference:
       timeout: 10s
     limits:

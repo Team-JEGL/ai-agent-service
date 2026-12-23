@@ -2,6 +2,7 @@ package com.github.teamjegl.ai.agent.lifecycle
 
 import com.github.teamjegl.ai.agent.event.AgentEvents
 import com.github.teamjegl.ai.agent.event.AgentOutbox
+import com.github.teamjegl.ai.agent.provisioning.ProvisioningStore
 import com.github.teamjegl.ai.shared.FieldError
 import com.github.teamjegl.ai.shared.ProblemException
 import com.github.teamjegl.common.core.UuidV7Generator
@@ -13,7 +14,7 @@ import java.time.Clock
 import java.time.Instant
 import java.util.UUID
 
-/** Registration input. The user must already exist with a prepared profile (AMC-U1 provisioning is later). */
+/** Registration input. [userId] must be an AI user provisioned through AMC-U1 (account and ready profile). */
 data class Registration(
     val userId: UUID,
     val configVersion: Int,
@@ -38,6 +39,7 @@ class AgentService(
     private val outbox: AgentOutbox,
     private val clock: Clock,
     private val transactions: TransactionTemplate,
+    private val provisionings: ProvisioningStore,
 ) {
     private val ids = UuidV7Generator()
 
@@ -45,6 +47,8 @@ class AgentService(
     fun register(request: Registration): Agent {
         val now = clock.instant()
         if (!now.isBefore(request.activeUntil)) throw AgentProblem.ended()
+        // AMC-U1: no agent (and so no execution) before the AI user's account and profile are ready.
+        if (!provisionings.isReady(request.userId)) throw AgentProblem.userNotProvisioned()
         val agent =
             Agent(
                 id = ids.next(),

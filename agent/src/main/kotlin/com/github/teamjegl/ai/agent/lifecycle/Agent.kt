@@ -34,6 +34,8 @@ class AgentProblem(
 
         fun exists() = AgentProblem(409, "AI_AGENT_ALREADY_EXISTS")
 
+        fun userNotProvisioned() = AgentProblem(409, "AI_USER_NOT_PROVISIONED")
+
         fun ended() = AgentProblem(409, "AI_AGENT_PERIOD_ENDED")
 
         fun staleConfig() = AgentProblem(409, "AI_AGENT_CONFIG_VERSION_STALE")

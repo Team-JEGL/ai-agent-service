@@ -154,7 +154,7 @@ class VirtualRewardE2eTest
 
         @Test
         fun `0-won virtual grant E2E is idempotent across exact retries, configVersion changes and concurrency`() {
-            val agent = agents.register(Registration(ids.next(), 1, start, start + Duration.ofHours(2)))
+            val agent = agents.register(Registration(AgentTestProperties.provisionedUser(), 1, start, start + Duration.ofHours(2)))
             val occurrenceId = ids.next()
             val recipientId = ids.next()
             val decision = StructuredDecision(occurrenceId, "quest-welcome", recipientId, "slot-1", 0L)
@@ -209,7 +209,7 @@ class VirtualRewardE2eTest
 
         @Test
         fun `virtual grants for one occurrence stay isolated by recipient and effect slot on retry`() {
-            val agent = agents.register(Registration(ids.next(), 1, start, start + Duration.ofHours(2)))
+            val agent = agents.register(Registration(AgentTestProperties.provisionedUser(), 1, start, start + Duration.ofHours(2)))
             val base = StructuredDecision(ids.next(), "quest-welcome", ids.next(), "slot-1", 0L)
             val decisions = listOf(base, base.copy(recipientId = ids.next()), base.copy(effectSlot = "slot-2"))
             val entries = decisions.associateWith { executeVirtualGrant(agent.id, it) }
@@ -227,7 +227,7 @@ class VirtualRewardE2eTest
 
         @Test
         fun `non-zero amounts are rejected both in code and by the DB CHECK constraint`() {
-            val agent = agents.register(Registration(ids.next(), 1, start, start + Duration.ofHours(1)))
+            val agent = agents.register(Registration(AgentTestProperties.provisionedUser(), 1, start, start + Duration.ofHours(1)))
             val occurrenceId = ids.next()
             val recipientId = ids.next()
 
@@ -262,7 +262,7 @@ class VirtualRewardE2eTest
 
         @Test
         fun `activity period expiry, offline state and kill switches block new virtual grants`() {
-            val agent = agents.register(Registration(ids.next(), 1, start, start + Duration.ofMinutes(30)))
+            val agent = agents.register(Registration(AgentTestProperties.provisionedUser(), 1, start, start + Duration.ofMinutes(30)))
             val recipientId = ids.next()
 
             // 1. Agent Kill Switch blocks pre-effect permit recheck -> 0 ledger rows.

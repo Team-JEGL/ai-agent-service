@@ -5,7 +5,6 @@ import com.github.teamjegl.ai.agent.event.AgentOutboxRelay
 import com.github.teamjegl.ai.agent.lifecycle.AgentService
 import com.github.teamjegl.ai.agent.lifecycle.Registration
 import com.github.teamjegl.ai.shared.TestClock
-import com.github.teamjegl.common.core.UuidV7Generator
 import org.apache.kafka.clients.producer.ProducerRecord
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
@@ -34,8 +33,6 @@ class AgentOutboxRelayTest
         private val transactions: TransactionTemplate,
         private val clock: TestClock,
     ) {
-        private val ids = UuidV7Generator()
-
         @Test
         @Suppress("UNCHECKED_CAST")
         fun `publishes in sequence order with the agent ID key and retries after a failure`() {
@@ -43,7 +40,7 @@ class AgentOutboxRelayTest
             clock.now = Instant.parse("2026-12-14T00:00:10Z")
             val agent =
                 agents.register(
-                    Registration(ids.next(), 1, clock.instant(), clock.instant() + Duration.ofMinutes(1)),
+                    Registration(AgentTestProperties.provisionedUser(), 1, clock.instant(), clock.instant() + Duration.ofMinutes(1)),
                 )
             clock.advance(Duration.ofMinutes(1))
             agents.expireDue()

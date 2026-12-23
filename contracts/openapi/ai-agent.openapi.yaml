@@ -8,18 +8,19 @@ info:
     관리자 경로는 ADMIN 역할과 이번 인증의 MFA(`amr=mfa`)를 요구하며 작업별 scope를 분리한다:
     일반 관리·긴급 Kill Switch 중단·해제 요청은 `ai.agent:admin`, 해제 승인은 `ai.kill-switch:approve`,
     해제 실행은 `ai.kill-switch:release`가 필요하다.
-    내부 경로는 Gateway 서비스 토큰(`ai.task:read`)만 허용한다.
+    내부 경로는 Gateway 서비스 토큰(`ai.task:read`, 호출 클라이언트 `svc-ai-gateway`)만 허용한다.
+    AMC-U1: 에이전트로 등록할 사용자는 먼저 `user-provisionings`로 auth-service AI 계정과 user-service AI 프로필을
+    준비해야 한다. 준비 전 등록은 409 `AI_USER_NOT_PROVISIONED`이다.
     오류는 공통 Problem(application/problem+json)이다.
   x-pending-decision:
-    - SAS 서비스 토큰과 관리자 scope의 audience·scope 값 및 호출자 등록
-    - Auth·User 프로비저닝 연동(AMC-U1/U2)
+    - AMC-U2 큐·제어 연동
 servers:
   - url: https://ai-agent.platform.invalid
 paths:
   /api/v1/admin/ai/agents:
     post:
       operationId: registerAiAgent
-      summary: 준비된 실제 사용자 ID로 AI 에이전트 등록(ACTIVE, version 1, ai.agent.created.v1)
+      summary: AMC-U1으로 준비된 AI 사용자 ID로 AI 에이전트 등록(ACTIVE, version 1, ai.agent.created.v1)
       requestBody:
         required: true
         content:
@@ -31,7 +32,7 @@ paths:
         '401': { $ref: '#/components/responses/Problem' }
         '403': { $ref: '#/components/responses/Problem' }
         '409':
-          description: AI_AGENT_ALREADY_EXISTS(같은 userId) 또는 AI_AGENT_PERIOD_ENDED
+          description: AI_AGENT_ALREADY_EXISTS(같은 userId), AI_AGENT_PERIOD_ENDED 또는 AI_USER_NOT_PROVISIONED(AMC-U1 미완료)
           content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
   /api/v1/admin/ai/agents/{agentId}:
     get:
@@ -147,6 +148,49 @@ paths:
         '409':
           description: KILL_SWITCH_APPROVAL_INVALID
           content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+  /api/v1/admin/ai/user-provisionings:
+    post:
+      operationId: provisionAiUser
+      summary: AMC-U1 AI 사용자 프로비저닝(auth AI 계정 → user AI 프로필). 같은 키·같은 프로필 재요청은 이어서 처리
+      description: |
+        `ai.agent:admin`(ADMIN + MFA). auth-service `POST /api/v1/internal/ai-accounts`(provisioningKey 멱등)를 호출한 뒤
+        user-service `PUT /api/v1/internal/ai-profiles/{userId}`(approvedConfigVersion 멱등)를 호출한다. 각 단계는 끝날 때마다
+        저장되며, 실패한 단계는 같은 요청 재전송이나 재개 작업이 그 단계부터 다시 실행한다. 서비스 토큰을 얻지 못하면
+        원격 호출 없이 실패한다(fail-closed). 원격 400·409·412·422는 확정 거부, 그 밖의 실패(404 포함)는 일시 실패다.
+        같은 단계에서 403이 연달아 상한(기본 3회)에 이르면 재개 작업이 멈추며(suspended), 같은 요청을 다시 보내면 이어서 처리한다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AiUserProvisioningRequest' }
+      responses:
+        '200':
+          description: READY. 같은 키의 재요청도 같은 userId를 반환한다
+          content: { application/json: { schema: { $ref: '#/components/schemas/AiUserProvisioning' } } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '409':
+          description: AI_PROVISIONING_KEY_CONFLICT(같은 키, 다른 프로필) 또는 AI_PROVISIONING_REJECTED(원격 서비스의 확정 거부, 키 종료)
+          content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+        '503':
+          description: |
+            AI_PROVISIONING_INCOMPLETE: 진행 상태는 저장됐고 `Retry-After` 뒤 같은 요청으로 이어서 처리한다.
+            AI_PROVISIONING_SUSPENDED: 403이 반복돼 자동 재시도가 멈췄다(`Retry-After` 없음). scope·클라이언트 등록을 고친 뒤 같은 요청을 다시 보낸다
+          headers:
+            Retry-After: { schema: { type: integer, minimum: 1 } }
+          content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+    get:
+      operationId: getAiUserProvisioning
+      summary: 프로비저닝 진행 상태 조회
+      parameters:
+        - name: provisioningKey
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/ProvisioningKey' }
+      responses:
+        '200':
+          description: 진행 상태
+          content: { application/json: { schema: { $ref: '#/components/schemas/AiUserProvisioning' } } }
+        '404': { $ref: '#/components/responses/Problem' }
   /api/v1/internal/ai/tasks/{taskId}/inference-permit:
     get:
       operationId: getAiInferencePermit
@@ -217,12 +261,43 @@ components:
         - MAINTENANCE_COMPLETE
         - POLICY_UPDATED
         - RISK_MITIGATED
+    ProvisioningKey:
+      type: string
+      pattern: ^[A-Za-z0-9._:@/-]{1,128}$
+      description: auth-service provisioningKey. 재개 핸들이기도 하다
+    AiUserProvisioningRequest:
+      type: object
+      additionalProperties: false
+      required: [provisioningKey, approvedConfigVersion, nickname]
+      properties:
+        provisioningKey: { $ref: '#/components/schemas/ProvisioningKey' }
+        approvedConfigVersion: { type: integer, format: int64, minimum: 1 }
+        nickname: { type: string, pattern: '^[가-힣A-Za-z0-9_]{2,20}$' }
+        bio: { type: [string, 'null'], maxLength: 1000 }
+    AiUserProvisioning:
+      type: object
+      required: [provisioningKey, status, userId, approvedConfigVersion, nickname, attempts, lastErrorCode, suspended, failedStep, nextAttemptAt, readyAt]
+      properties:
+        provisioningKey: { $ref: '#/components/schemas/ProvisioningKey' }
+        status: { type: string, enum: [ACCOUNT_PENDING, PROFILE_PENDING, READY, FAILED] }
+        userId: { oneOf: [{ $ref: '#/components/schemas/Uuid7' }, { type: 'null' }], description: auth-service accountId }
+        approvedConfigVersion: { type: integer, format: int64, minimum: 1 }
+        nickname: { type: string }
+        attempts: { type: integer, minimum: 0, description: 실패한 단계 시도 수 }
+        lastErrorCode: { type: [string, 'null'], description: '마지막 실패 코드(예: AUTH_STATUS_503, SERVICE_TOKEN_UNAVAILABLE, USER_ACTOR_KIND_CONFLICT)' }
+        suspended: { type: boolean, description: 진행 중이지만 403 반복으로 재개 작업이 재시도하지 않는 상태. 같은 요청을 다시 보내면 이어서 처리한다 }
+        failedStep:
+          type: [string, 'null']
+          enum: [ACCOUNT, PROFILE, null]
+          description: FAILED일 때 실패한 단계. PROFILE이면 auth-service에 프로필 없는 AI 계정(userId)이 남아 있어 수동 정리가 필요하다
+        nextAttemptAt: { $ref: '#/components/schemas/Instant' }
+        readyAt: { oneOf: [{ $ref: '#/components/schemas/Instant' }, { type: 'null' }] }
     AgentRegistration:
       type: object
       additionalProperties: false
       required: [userId, configVersion, activeFrom, activeUntil]
       properties:
-        userId: { $ref: '#/components/schemas/Uuid7' }
+        userId: { $ref: '#/components/schemas/Uuid7', description: READY 상태로 프로비저닝된 AI 사용자 ID }
         configVersion: { type: integer, minimum: 1 }
         activeFrom: { $ref: '#/components/schemas/Instant' }
         activeUntil: { $ref: '#/components/schemas/Instant', description: UTC 종료 제외 }

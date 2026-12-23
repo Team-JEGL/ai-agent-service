@@ -63,7 +63,7 @@ class AdminAuditAndAtomicityTest
         @Test
         fun `kill switch mutations roll back atomically when admin audit insert fails`() {
             val now = clock.now
-            val agent = agents.register(Registration(ids.next(), 1, now.minusSeconds(60), now.plusSeconds(3600)))
+            val agent = agents.register(Registration(AgentTestProperties.provisionedUser(), 1, now.minusSeconds(60), now.plusSeconds(3600)))
             val beforeGlobal = killSwitches.global()
 
             // 1. Engage global & agent roll back when audit insert fails.
