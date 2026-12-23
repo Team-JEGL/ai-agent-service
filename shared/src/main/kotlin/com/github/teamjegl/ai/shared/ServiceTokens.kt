@@ -11,7 +11,10 @@ fun interface ServiceTokenProvider {
     /** A bearer token for [audience]. Throws [ServiceTokenUnavailable] instead of returning a doubtful token. */
     fun token(audience: String): String
 
-    /** A resource server rejected [token] (401). Drops it from any cache so the next call obtains a new one. */
+    /**
+     * A resource server rejected [token] (401, or a 403 the caller judges persistent). Drops it from any cache so
+     * the next call obtains a new one.
+     */
     fun invalidate(
         audience: String,
         token: String,

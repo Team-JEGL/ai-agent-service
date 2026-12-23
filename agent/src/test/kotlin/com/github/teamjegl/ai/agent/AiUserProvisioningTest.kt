@@ -43,7 +43,9 @@ import java.util.UUID
 import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * AMC-U1 provisioning and the SAS client_credentials provider wired into the running Agent: real token requests
@@ -223,7 +225,7 @@ class AiUserProvisioningTest
         }
 
         @Test
-        fun `concurrent requests for one key create one account with one token per audience`() {
+        fun `concurrent requests for one key are processed once and the others are told it is in progress`() {
             val key = "amc-u1:${ids.next()}"
             stubs.delayMillis = 100
             endpoint.delayMillis = 200
@@ -244,11 +246,75 @@ class AiUserProvisioningTest
                     futures.map { it.get() }
                 }
 
-            assertThat(results.map { it.statusCode() }).containsOnly(200)
-            assertThat(results.map { json(it)["userId"].asString() }.toSet()).hasSize(1)
+            // Whoever holds the key works on it; a request arriving meanwhile gets 503 IN_PROGRESS and calls nothing,
+            // one arriving after it finished sees READY.
+            assertThat(results.map { it.statusCode() }).containsOnly(200, 503).contains(200)
+            results.filter { it.statusCode() == 503 }.forEach {
+                assertThat(json(it)["code"].asString()).isEqualTo("AI_PROVISIONING_IN_PROGRESS")
+                assertThat(it.headers().firstValue("Retry-After")).isPresent()
+            }
+            assertThat(stubs.authCalls.get()).isEqualTo(1)
+            assertThat(stubs.userCalls.get()).isEqualTo(1)
+            assertThat(endpoint.requests.get()).isEqualTo(2)
+            assertThat(json(provision(key))["status"].asString()).isEqualTo("READY")
             assertThat(stubs.accounts).hasSize(1)
             assertThat(stubs.profiles).hasSize(1)
-            assertThat(endpoint.requests.get()).isEqualTo(2)
+        }
+
+        @Test
+        fun `a repeated request does not touch a key the resume worker is working on, and vice versa`() {
+            val key = "amc-u1:${ids.next()}"
+            // The admin request holds the key during its auth call: the worker leaves it alone though it is due.
+            val leasedByWorker = AtomicInteger(-1)
+            stubs.onCall = { if (leasedByWorker.get() < 0) leasedByWorker.set(provisioner.resumeDue()) }
+            stubs.authFailures += 503
+            assertProblem(provision(key), 503, "AI_PROVISIONING_INCOMPLETE")
+            assertThat(leasedByWorker.get()).isZero()
+
+            // The worker holds the key during its auth call: a repeated admin request is answered without calls.
+            clock.advance(Duration.ofSeconds(11))
+            val duringWorker = AtomicReference<HttpResponse<String>>()
+            stubs.onCall = { if (duringWorker.get() == null) duringWorker.set(provision(key)) }
+            assertThat(provisioner.resumeDue()).isEqualTo(1)
+
+            assertProblem(duringWorker.get(), 503, "AI_PROVISIONING_IN_PROGRESS")
+            assertThat(duringWorker.get().headers().firstValue("Retry-After")).isPresent()
+            assertThat(status(key)["status"].asString()).isEqualTo("READY")
+            assertThat(stubs.authCalls.get()).isEqualTo(2)
+            assertThat(stubs.userCalls.get()).isEqualTo(1)
+        }
+
+        @Test
+        fun `a caller whose lease ran out cannot overwrite the next owner's progress`(output: CapturedOutput) {
+            val key = "amc-u1:${ids.next()}"
+            stubs.authFailures += 503
+            assertProblem(provision(key), 503, "AI_PROVISIONING_INCOMPLETE")
+            clock.advance(Duration.ofSeconds(11))
+            // The worker's auth call outlives its lease; meanwhile an admin request takes the key over and finishes.
+            val takeover = AtomicReference<HttpResponse<String>>()
+            val first = AtomicBoolean(true)
+            stubs.onCall = {
+                if (first.getAndSet(false)) {
+                    clock.advance(provisioner.rowLease.plusSeconds(1))
+                    takeover.set(provision(key))
+                }
+            }
+
+            assertThat(provisioner.resumeDue()).isEqualTo(1)
+
+            assertThat(takeover.get().statusCode()).isEqualTo(200)
+            val row = status(key)
+            assertThat(row["status"].asString()).isEqualTo("READY")
+            assertThat(row["attempts"].asInt()).isEqualTo(1)
+            // The worker's late answer was not recorded, and it did not go on to the profile step.
+            assertThat(stubs.userCalls.get()).isEqualTo(1)
+            assertThat(output.all).contains("lease lost before the outcome was recorded")
+        }
+
+        @Test
+        fun `the row lease covers database waits and clock skew`() {
+            // db-wait × 2 + token timeout (1 s in this test) × 2 + provisioning timeout + clock skew + margin
+            assertThat(provisioner.rowLease).isEqualTo(Duration.ofSeconds(30 * 2 + 1 * 2 + 5 + 5 + 10))
         }
 
         @Test
@@ -371,6 +437,93 @@ class AiUserProvisioningTest
             val failed = status(key)
             assertThat(failed["failedStep"].asString()).isEqualTo("ACCOUNT")
             assertThat(failed["userId"].isNull).isTrue()
+        }
+
+        @Test
+        fun `a single 403 is retried with the same token and the token is replaced only before the last attempt`() {
+            val key = "amc-u1:${ids.next()}"
+            stubs.userFailures += 403
+
+            assertProblem(provision(key), 503, "AI_PROVISIONING_INCOMPLETE")
+            val issued = endpoint.requests.get()
+            // The first 403 kept the user-service token: another key is provisioned without a new token request.
+            assertThat(json(provision("amc-u1:${ids.next()}"))["status"].asString()).isEqualTo("READY")
+            assertThat(endpoint.requests.get()).isEqualTo(issued)
+            stubs.userFailures += 403
+
+            // The second 403 (one attempt before suspension) drops it, so the next attempt carries a new token.
+            clock.advance(Duration.ofSeconds(11))
+            assertThat(provisioner.resumeDue()).isEqualTo(1)
+            assertThat(status(key)["lastErrorCode"].asString()).isEqualTo("USER_STATUS_403")
+            assertThat(endpoint.requests.get()).isEqualTo(issued)
+            clock.advance(Duration.ofSeconds(21))
+            assertThat(provisioner.resumeDue()).isEqualTo(1)
+
+            val done = status(key)
+            assertThat(done["status"].asString()).isEqualTo("READY")
+            assertThat(done["suspended"].asBoolean()).isFalse()
+            assertThat(endpoint.requests.get()).isEqualTo(issued + 1)
+        }
+
+        @Test
+        fun `account answers that fail validation are retried, never recorded`() {
+            val key = "amc-u1:${ids.next()}"
+            val valid = """"accountId":"${ids.next()}","accountType":"AI_AGENT","status":"ACTIVE""""
+            val invalid =
+                listOf(
+                    """{$valid,"provisioningKey":"amc-u1:another"}""",
+                    """{"accountId":"${ids.next()}","accountType":"HUMAN","status":"ACTIVE","provisioningKey":"$key"}""",
+                    """{"accountId":"${ids.next()}","accountType":"AI_AGENT","status":"SUSPENDED","provisioningKey":"$key"}""",
+                    """{"accountId":"${UUID.randomUUID()}","accountType":"AI_AGENT","status":"ACTIVE","provisioningKey":"$key"}""",
+                    """{"accountType":"AI_AGENT","status":"ACTIVE","provisioningKey":"$key"}""",
+                    """["not", "an", "object"]""",
+                    "not json",
+                    """{"pad":"${"x".repeat(70 * 1024)}"}""",
+                )
+
+            invalid.forEachIndexed { index, body ->
+                stubs.authBodies += body
+                assertProblem(provision(key), 503, "AI_PROVISIONING_INCOMPLETE")
+                val row = status(key)
+                assertThat(row["status"].asString()).isEqualTo("ACCOUNT_PENDING")
+                assertThat(row["lastErrorCode"].asString()).isEqualTo("AUTH_RESPONSE_INVALID")
+                assertThat(row["userId"].isNull).isTrue()
+                assertThat(row["attempts"].asInt()).isEqualTo(index + 1)
+            }
+            assertThat(stubs.userCalls.get()).isZero()
+
+            val ready = json(provision(key))
+            assertThat(ready["status"].asString()).isEqualTo("READY")
+            assertThat(UUID.fromString(ready["userId"].asString())).isEqualTo(stubs.accounts[key])
+        }
+
+        @Test
+        fun `profile answers that fail validation are retried and keep the profile pending`() {
+            val key = "amc-u1:${ids.next()}"
+            stubs.userFailures += 500
+            assertProblem(provision(key), 503, "AI_PROVISIONING_INCOMPLETE")
+            val userId = status(key)["userId"].asString()
+            val invalid =
+                listOf(
+                    """{"userId":"${ids.next()}","actorKind":"AI","ready":true,"approvedConfigVersion":1}""",
+                    """{"userId":"$userId","actorKind":"HUMAN","ready":true,"approvedConfigVersion":1}""",
+                    """{"userId":"$userId","actorKind":"AI","ready":false,"approvedConfigVersion":1}""",
+                    """{"userId":"$userId","actorKind":"AI","ready":true,"approvedConfigVersion":2}""",
+                    "",
+                    """{"pad":"${"x".repeat(70 * 1024)}"}""",
+                )
+
+            invalid.forEach { body ->
+                stubs.userBodies += body
+                assertProblem(provision(key), 503, "AI_PROVISIONING_INCOMPLETE")
+                val row = status(key)
+                assertThat(row["status"].asString()).isEqualTo("PROFILE_PENDING")
+                assertThat(row["lastErrorCode"].asString()).isEqualTo("USER_RESPONSE_INVALID")
+            }
+            assertProblem(register(UUID.fromString(userId)), 409, "AI_USER_NOT_PROVISIONED")
+
+            assertThat(json(provision(key))["status"].asString()).isEqualTo("READY")
+            assertThat(stubs.authCalls.get()).isEqualTo(1)
         }
 
         @Test

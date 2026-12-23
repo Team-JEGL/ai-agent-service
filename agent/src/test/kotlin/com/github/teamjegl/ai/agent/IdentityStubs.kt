@@ -53,6 +53,10 @@ class IdentityStubs : AutoCloseable {
     val authLostResponses = ConcurrentLinkedQueue<Int>()
     val userFailures = ConcurrentLinkedQueue<Int>()
 
+    /** Raw bodies sent (in order) with 200 in place of a successful answer, e.g. to break response validation. */
+    val authBodies = ConcurrentLinkedQueue<String>()
+    val userBodies = ConcurrentLinkedQueue<String>()
+
     @Volatile var delayMillis = 0L
 
     private val server =
@@ -78,6 +82,8 @@ class IdentityStubs : AutoCloseable {
         authFailures.clear()
         authLostResponses.clear()
         userFailures.clear()
+        authBodies.clear()
+        userBodies.clear()
         delayMillis = 0
     }
 
@@ -97,7 +103,8 @@ class IdentityStubs : AutoCloseable {
                 created = true
                 ids.next()
             }
-        authLostResponses.poll()?.let { return respond(exchange, it, problem("INTERNAL_ERROR")) }
+        val replaced = authLostResponses.poll()?.let { it to problem("INTERNAL_ERROR") } ?: authBodies.poll()?.let { 200 to it }
+        if (replaced != null) return respond(exchange, replaced.first, replaced.second)
         val body =
             mapOf(
                 "accountId" to id.toString(),
@@ -122,6 +129,7 @@ class IdentityStubs : AutoCloseable {
             when {
                 failure != null -> failure to problem("INTERNAL_ERROR")
                 userId in humanUsers -> 409 to problem("USER_ACTOR_KIND_CONFLICT")
+                userBodies.isNotEmpty() -> 200 to userBodies.poll()
                 else -> upsert(userId, mapper.readTree(exchange.requestBody.readAllBytes()))
             }
         respond(exchange, status, body)

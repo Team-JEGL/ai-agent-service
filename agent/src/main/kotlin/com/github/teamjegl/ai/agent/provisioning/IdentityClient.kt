@@ -75,10 +75,17 @@ class IdentityClient(
             .followRedirects(HttpClient.Redirect.NEVER)
             .build()
 
-    /** Creates or returns the AI account for [key] (idempotent in auth-service). */
-    fun provisionAccount(key: String): StepResult {
+    /**
+     * Creates or returns the AI account for [key] (idempotent in auth-service). [renewTokenOnForbidden]: whether a
+     * 403 also drops the service token (see `AiUserProvisioner`); a 401 always does.
+     */
+    fun provisionAccount(
+        key: String,
+        renewTokenOnForbidden: Boolean = true,
+    ): StepResult {
         val body = mapper.writeValueAsString(mapOf("provisioningKey" to key))
-        return call(AUTH_AUDIENCE, "AUTH", post(URI.create(settings.authBaseUrl + "/api/v1/internal/ai-accounts"), body)) { json ->
+        val request = post(URI.create(settings.authBaseUrl + "/api/v1/internal/ai-accounts"), body)
+        return call(AUTH_AUDIENCE, "AUTH", request, renewTokenOnForbidden) { json ->
             val id = parseUuid7(json.text("accountId"))
             val valid =
                 json.text("accountType") == "AI_AGENT" && json.text("provisioningKey") == key && json.text("status") == "ACTIVE"
@@ -90,6 +97,7 @@ class IdentityClient(
     fun upsertProfile(
         accountId: UUID,
         profile: AiProfileSpec,
+        renewTokenOnForbidden: Boolean = true,
     ): StepResult {
         val body =
             mapper.writeValueAsString(
@@ -101,7 +109,7 @@ class IdentityClient(
             )
         val path = "/api/v1/internal/ai-profiles/" + URLEncoder.encode(accountId.toString(), StandardCharsets.UTF_8)
         val request = base(URI.create(settings.userBaseUrl + path)).PUT(HttpRequest.BodyPublishers.ofString(body))
-        return call(USER_AUDIENCE, "USER", request) { json ->
+        return call(USER_AUDIENCE, "USER", request, renewTokenOnForbidden) { json ->
             val ready =
                 json.text("userId") == accountId.toString() &&
                     json.text("actorKind") == "AI" &&
@@ -127,6 +135,7 @@ class IdentityClient(
         audience: String,
         prefix: String,
         builder: HttpRequest.Builder,
+        renewTokenOnForbidden: Boolean,
         success: (JsonNode) -> StepResult,
     ): StepResult {
         val token =
@@ -136,23 +145,35 @@ class IdentityClient(
                 return StepResult.Retry("SERVICE_TOKEN_UNAVAILABLE", ForbiddenStreak.KEEP)
             }
         return when (val sent = send(builder.header("Authorization", "Bearer $token").build())) {
-            is Sent.Answer -> answer(audience, prefix, token, sent.response, success)
+            is Sent.Answer -> answer(Caller(audience, prefix, token, renewTokenOnForbidden), sent.response, success)
             Sent.Timeout -> StepResult.Retry("${prefix}_TIMEOUT", ForbiddenStreak.KEEP)
             Sent.Unreachable -> StepResult.Retry("${prefix}_UNREACHABLE", ForbiddenStreak.KEEP)
         }
     }
 
+    /** Who sent a call: the audience and token used, the code prefix, and whether a 403 drops the token. */
+    private class Caller(
+        val audience: String,
+        val prefix: String,
+        val token: String,
+        val renewTokenOnForbidden: Boolean,
+    ) {
+        override fun toString() = "Caller(audience=$audience)"
+    }
+
     private fun answer(
-        audience: String,
-        prefix: String,
-        token: String,
+        caller: Caller,
         response: BoundedResponse,
         success: (JsonNode) -> StepResult,
     ): StepResult {
         val status = response.status
-        // 401: the token was refused. 403: it may predate a scope fix. Either way the next call gets a new token,
-        // and the provider replaces a token no sooner than its reissue interval after issuing it.
-        if (status == UNAUTHORIZED || status == FORBIDDEN) tokens.invalidate(audience, token)
+        val prefix = caller.prefix
+        // 401: the token was refused, so the next call gets a new one. 403: the token may predate a scope fix, but a
+        // single 403 may also be transient, so the caller decides. The provider replaces a token no sooner than its
+        // reissue interval after issuing it either way.
+        if (status == UNAUTHORIZED || (status == FORBIDDEN && caller.renewTokenOnForbidden)) {
+            tokens.invalidate(caller.audience, caller.token)
+        }
         val json = if (response.tooLarge) null else read(response.body)
         return when (status) {
             in SUCCESS -> json?.let(success) ?: StepResult.Retry("${prefix}_RESPONSE_INVALID")
