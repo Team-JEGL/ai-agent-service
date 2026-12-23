@@ -38,13 +38,32 @@ ai:
     security:
       issuer: ${AI_AGENT_JWT_ISSUER}
       jwk-set-uri: ${AI_AGENT_JWT_JWK_SET_URI:}
-      # Placeholders until the SAS registration contract.
+      # Registered in auth-service (D-V41-42·43).
       audience: ai-agent-service
       admin-scope: ai.agent:admin
       kill-switch-approve-scope: ai.kill-switch:approve
       kill-switch-release-scope: ai.kill-switch:release
       permit-scope: ai.task:read
-      permit-callers: ai-gateway
+      permit-callers: svc-ai-gateway
+    # Outbound SAS client (private_key_jwt + client_credentials). Without a JWK every outbound call fails closed.
+    service-client:
+      client-id: svc-ai-agent
+      jwk: ${AI_AGENT_CLIENT_JWK_PATH:}
+      token-uri: ${AI_AGENT_TOKEN_URI:}
+      refresh-skew: 60s
+      timeout: 5s
+      failure-backoff: 5s
+      scopes:
+        ai-gateway: ai.inference:invoke
+        auth-service: auth.ai-account:provision
+        user-service: user.ai-profile:write
+    # AMC-U1: AI user provisioning through the auth-service and user-service internal APIs.
+    provisioning:
+      auth-base-url: ${AI_AGENT_AUTH_BASE_URL:http://localhost:8082}
+      user-base-url: ${AI_AGENT_USER_BASE_URL:http://localhost:8083}
+      timeout: 5s
+      retry-base: 10s
+      retry-max: 10m
     task:
       ttl: 5m
       permit-ttl: 2s

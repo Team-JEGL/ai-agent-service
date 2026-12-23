@@ -48,6 +48,7 @@ class AgentTaskContextClient(
                 .header("Authorization", "Bearer $token")
                 .exchange { _, response ->
                     val status = response.statusCode
+                    if (status.value() == UNAUTHORIZED) tokens.invalidate(AGENT_AUDIENCE, token)
                     when {
                         status.is2xxSuccessful -> permit(response.bodyTo(JsonNode::class.java), taskId, featureKey)
                         denied(status) -> TaskDecision.Denied("TASK_NOT_PERMITTED")
@@ -124,5 +125,6 @@ class AgentTaskContextClient(
         const val AGENT_AUDIENCE = "ai-agent-service"
         private const val MIN_AGENT_VERSION = 1L
         private const val MIN_GENERATION = 0L
+        private const val UNAUTHORIZED = 401
     }
 }

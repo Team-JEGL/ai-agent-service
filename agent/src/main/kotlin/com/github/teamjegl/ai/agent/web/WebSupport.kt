@@ -90,6 +90,29 @@ class RequestFields(
         return if (node != null && node.isInt && node.asInt() >= 1) node.asInt() else fail(name, 1)
     }
 
+    fun positiveLong(name: String): Long {
+        val value = body.get(name)?.takeIf { it.isIntegralNumber && it.canConvertToLong() }?.asLong()
+        return if (value != null && value >= 1) value else fail(name, 1L)
+    }
+
+    /** A required string matching [pattern]. */
+    fun matching(
+        name: String,
+        pattern: Regex,
+    ): String = text(name)?.takeIf(pattern::matches) ?: fail(name, "")
+
+    /** An optional, nullable string of at most [maxCodePoints] code points without NUL. */
+    fun optionalText(
+        name: String,
+        maxCodePoints: Int,
+    ): String? {
+        val node = body.get(name)
+        if (node == null || node.isNull) return null
+        val value = node.takeIf { it.isString }?.asString()
+        val valid = value != null && value.codePointCount(0, value.length) <= maxCodePoints && '\u0000' !in value
+        return if (valid) value else fail(name, null)
+    }
+
     fun instant(name: String): Instant =
         text(name)?.takeIf { it.endsWith("Z") }?.let {
             try {

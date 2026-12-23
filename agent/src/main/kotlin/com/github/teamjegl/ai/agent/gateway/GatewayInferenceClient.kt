@@ -106,17 +106,22 @@ class GatewayInferenceClient(
         key: UUID,
         timeout: Duration,
     ): HttpResponse<String>? {
+        val audience = properties.gateway.audience
+        val token = tokens.token(audience)
         val request =
             HttpRequest
                 .newBuilder(URI.create(properties.gateway.baseUrl + "/api/v1/internal/ai/inferences"))
                 .timeout(timeout)
-                .header("Authorization", "Bearer " + tokens.token(properties.gateway.audience))
+                .header("Authorization", "Bearer $token")
                 .header("Content-Type", "application/json")
                 .header("Idempotency-Key", key.toString())
                 .POST(HttpRequest.BodyPublishers.ofString(body))
                 .build()
         return try {
-            http.send(request, HttpResponse.BodyHandlers.ofString())
+            http.send(request, HttpResponse.BodyHandlers.ofString()).also {
+                // A rejected token is dropped so the next call obtains a fresh one; this call still fails.
+                if (it.statusCode() == UNAUTHORIZED) tokens.invalidate(audience, token)
+            }
         } catch (_: IOException) {
             null
         }
@@ -160,5 +165,6 @@ class GatewayInferenceClient(
 
     private companion object {
         val retryStatuses = setOf(503, 504)
+        const val UNAUTHORIZED = 401
     }
 }

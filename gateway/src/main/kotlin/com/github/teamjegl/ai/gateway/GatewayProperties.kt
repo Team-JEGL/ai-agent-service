@@ -1,5 +1,6 @@
 package com.github.teamjegl.ai.gateway
 
+import com.github.teamjegl.ai.shared.ServiceClientProperties
 import org.springframework.boot.context.properties.ConfigurationProperties
 import java.time.Duration
 
@@ -11,14 +12,15 @@ data class GatewayProperties(
     val idempotency: Idempotency = Idempotency(),
     val audit: Audit = Audit(),
     val agent: Agent = Agent(),
+    val serviceClient: ServiceClientProperties = DEFAULT_SERVICE_CLIENT,
 ) {
-    /** SAS verification values. Audience and scope are placeholders until the SAS registration contract. */
+    /** SAS verification values. Audience, scope and callers follow the auth-service registration (D-V41-42·43). */
     data class Security(
         val issuer: String,
         val jwkSetUri: String = "",
         val audience: String = "ai-gateway",
         val scope: String = "ai.inference:invoke",
-        val callers: Set<String> = setOf("ai-agent-service"),
+        val callers: Set<String> = setOf("svc-ai-agent"),
     )
 
     /** Server-side inference deadline and short permit TTL ceiling. */
@@ -69,4 +71,10 @@ data class GatewayProperties(
         val baseUrl: String = "http://localhost:8081",
         val timeout: Duration = Duration.ofSeconds(2),
     )
+
+    companion object {
+        /** `svc-ai-gateway` may only request `ai.task:read` for the Agent module. */
+        val DEFAULT_SERVICE_CLIENT =
+            ServiceClientProperties(clientId = "svc-ai-gateway", scopes = mapOf("ai-agent-service" to "ai.task:read"))
+    }
 }

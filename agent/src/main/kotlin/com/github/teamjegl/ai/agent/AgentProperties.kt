@@ -1,5 +1,6 @@
 package com.github.teamjegl.ai.agent
 
+import com.github.teamjegl.ai.shared.ServiceClientProperties
 import org.springframework.boot.context.properties.ConfigurationProperties
 import java.time.Duration
 
@@ -9,8 +10,10 @@ data class AgentProperties(
     val task: Task = Task(),
     val gateway: Gateway = Gateway(),
     val audit: Audit = Audit(),
+    val serviceClient: ServiceClientProperties = DEFAULT_SERVICE_CLIENT,
+    val provisioning: Provisioning = Provisioning(),
 ) {
-    /** SAS verification values. Scopes are placeholders until the SAS registration contract. */
+    /** SAS verification values. Audience, scopes and callers follow the auth-service registration (D-V41-42·43). */
     data class Security(
         val issuer: String,
         val jwkSetUri: String = "",
@@ -19,7 +22,7 @@ data class AgentProperties(
         val killSwitchApproveScope: String = "ai.kill-switch:approve",
         val killSwitchReleaseScope: String = "ai.kill-switch:release",
         val permitScope: String = "ai.task:read",
-        val permitCallers: Set<String> = setOf("ai-gateway"),
+        val permitCallers: Set<String> = setOf("svc-ai-gateway"),
     )
 
     data class Task(
@@ -57,5 +60,36 @@ data class AgentProperties(
             val username: String = "",
             val password: String = "",
         )
+    }
+
+    /**
+     * AMC-U1 AI user provisioning through auth-service and user-service internal APIs. Incomplete provisioning
+     * is resumed with backoff between [retryBase] and [retryMax].
+     */
+    data class Provisioning(
+        val authBaseUrl: String = "http://localhost:8082",
+        val userBaseUrl: String = "http://localhost:8083",
+        val timeout: Duration = Duration.ofSeconds(5),
+        val retryBase: Duration = Duration.ofSeconds(10),
+        val retryMax: Duration = Duration.ofMinutes(10),
+        val batchSize: Int = 20,
+    ) {
+        init {
+            require(retryBase > Duration.ZERO && retryMax >= retryBase && batchSize > 0)
+        }
+    }
+
+    companion object {
+        /** `svc-ai-agent` scopes registered in auth-service (one scope per target audience). */
+        val DEFAULT_SERVICE_CLIENT =
+            ServiceClientProperties(
+                clientId = "svc-ai-agent",
+                scopes =
+                    mapOf(
+                        "ai-gateway" to "ai.inference:invoke",
+                        "auth-service" to "auth.ai-account:provision",
+                        "user-service" to "user.ai-profile:write",
+                    ),
+            )
     }
 }

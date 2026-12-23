@@ -22,7 +22,7 @@ class AgentTaskContextClientTest {
     private val ids = UuidV7Generator()
     private val task = ids.next()
     private val agent = ids.next()
-    private val caller = Caller(TokenKind.SERVICE, "ai-agent-service", "ai-agent-service")
+    private val caller = Caller(TokenKind.SERVICE, "svc-ai-agent", "svc-ai-agent")
 
     @Volatile private var status = 200
 

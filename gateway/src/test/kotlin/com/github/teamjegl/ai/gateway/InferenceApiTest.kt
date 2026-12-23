@@ -71,7 +71,7 @@ class InferenceApiTest
             JdbcClient.create(DriverManagerDataSource(accounts.url, accounts.migratorUser, accounts.migratorPassword))
         private val ids = UuidV7Generator()
         private val http = HttpClient.newHttpClient()
-        private val serviceToken = TestIssuer.service("ai-agent-service", "ai.inference:invoke", "ai-gateway")
+        private val serviceToken = TestIssuer.service("svc-ai-agent", "ai.inference:invoke", "ai-gateway")
 
         @BeforeEach
         fun reset() {
@@ -123,7 +123,7 @@ class InferenceApiTest
             assertThat(audits).hasSize(1)
             assertThat(audits[0])
                 .containsEntry("outcome", "SUCCEEDED")
-                .containsEntry("caller_client_id", "ai-agent-service")
+                .containsEntry("caller_client_id", "svc-ai-agent")
                 .containsEntry("agent_id", agent)
                 .containsEntry("input_tokens", 5)
             assertThat(audits[0].values.map { it.toString() }).noneMatch { it.contains("candidate action") }
@@ -318,9 +318,9 @@ class InferenceApiTest
             val anonymous = send(body(task), ids.next().toString(), token = null)
             assertProblem(anonymous, 401, "AUTH_UNAUTHENTICATED")
             assertThat(anonymous.headers().firstValue("WWW-Authenticate").get()).isEqualTo("Bearer")
-            val otherAudience = TestIssuer.service("ai-agent-service", "ai.inference:invoke", "social-service")
+            val otherAudience = TestIssuer.service("svc-ai-agent", "ai.inference:invoke", "social-service")
             assertProblem(send(body(task), ids.next().toString(), otherAudience), 401, "AUTH_UNAUTHENTICATED")
-            val noScope = TestIssuer.service("ai-agent-service", "other", "ai-gateway")
+            val noScope = TestIssuer.service("svc-ai-agent", "other", "ai-gateway")
             val insufficient = send(body(task), ids.next().toString(), noScope)
             assertProblem(insufficient, 403, "AUTH_INSUFFICIENT_SCOPE")
             assertThat(insufficient.headers().firstValue("WWW-Authenticate").get()).contains("ai.inference:invoke")
@@ -328,7 +328,7 @@ class InferenceApiTest
             assertProblem(send(body(task), ids.next().toString(), user), 403, "AUTH_FORBIDDEN")
             val expired =
                 TestIssuer.service(
-                    "ai-agent-service",
+                    "svc-ai-agent",
                     "ai.inference:invoke",
                     "ai-gateway",
                     mapOf("iat" to Instant.now().epochSecond - 2000, "exp" to Instant.now().epochSecond + 600),
@@ -717,7 +717,7 @@ class InferenceApiTest
                         inferenceService.infer(
                             InferenceRequest(taskId, "ai-agent.action", "mock:fixture-v1", "Select a candidate action."),
                             RequestMeta(
-                                Caller(TokenKind.SERVICE, "ai-agent-service", "ai-agent-service"),
+                                Caller(TokenKind.SERVICE, "svc-ai-agent", "svc-ai-agent"),
                                 key,
                                 traceId,
                                 "/api/v1/internal/ai/inferences",

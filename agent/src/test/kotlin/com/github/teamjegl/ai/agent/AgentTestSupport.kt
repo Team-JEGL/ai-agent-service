@@ -4,6 +4,7 @@ import com.github.teamjegl.ai.shared.ServiceDbAccounts
 import com.github.teamjegl.ai.shared.TestClock
 import com.github.teamjegl.ai.shared.TestDatabase
 import com.github.teamjegl.ai.shared.TestIssuer
+import com.github.teamjegl.common.core.UuidV7Generator
 import com.networknt.schema.SchemaRegistry
 import com.networknt.schema.SpecificationVersion
 import org.springframework.boot.test.context.TestConfiguration
@@ -13,13 +14,35 @@ import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.jdbc.datasource.DriverManagerDataSource
 import org.springframework.test.context.DynamicPropertyRegistry
 import java.io.File
+import java.util.UUID
 
 object AgentTestProperties {
+    private val ids = UuidV7Generator()
+
     fun accounts(): ServiceDbAccounts = TestDatabase.provisionServiceAccounts("ai_agent")
 
     fun migratorJdbc(): JdbcClient {
         val accounts = accounts()
         return JdbcClient.create(DriverManagerDataSource(accounts.url, accounts.migratorUser, accounts.migratorPassword))
+    }
+
+    /**
+     * A READY AMC-U1 provisioning row, standing in for an AI user whose auth account and user profile exist.
+     * Agent registration refuses users without one.
+     */
+    fun provisionedUser(): UUID {
+        val user = ids.next()
+        migratorJdbc()
+            .sql(
+                """
+                INSERT INTO ai_user_provisioning (provisioning_key, approved_config_version, nickname, status, account_id,
+                    next_attempt_at, created_at, updated_at, ready_at)
+                VALUES (:key, 1, 'fixture_ai', 'READY', :user, now(), now(), now(), now())
+                """.trimIndent(),
+            ).param("key", "fixture:$user")
+            .param("user", user)
+            .update()
+        return user
     }
 
     fun register(registry: DynamicPropertyRegistry) {
