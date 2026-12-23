@@ -37,6 +37,13 @@ class IdentityStubs : AutoCloseable {
 
     val authCalls = AtomicInteger()
     val userCalls = AtomicInteger()
+
+    /** Authorized calls per provisioningKey (auth) and per userId (user). */
+    val authCallsByKey = ConcurrentHashMap<String, AtomicInteger>()
+    val userCallsById = ConcurrentHashMap<UUID, AtomicInteger>()
+
+    /** Runs at the start of every call, e.g. to let test time pass while a call is in flight. */
+    @Volatile var onCall: (() -> Unit)? = null
     val unauthorized = AtomicInteger()
 
     /** Statuses returned (in order) before the auth stub processes a request. */
@@ -64,6 +71,9 @@ class IdentityStubs : AutoCloseable {
         humanUsers.clear()
         authCalls.set(0)
         userCalls.set(0)
+        authCallsByKey.clear()
+        userCallsById.clear()
+        onCall = null
         unauthorized.set(0)
         authFailures.clear()
         authLostResponses.clear()
@@ -75,10 +85,12 @@ class IdentityStubs : AutoCloseable {
 
     private fun account(exchange: HttpExchange) {
         authCalls.incrementAndGet()
+        onCall?.invoke()
         if (delayMillis > 0) Thread.sleep(delayMillis)
         if (!authorized(exchange, authDecoder, "auth.ai-account:provision")) return
-        authFailures.poll()?.let { return respond(exchange, it, problem("INTERNAL_ERROR")) }
         val key = mapper.readTree(exchange.requestBody.readAllBytes()).path("provisioningKey").asString()
+        authCallsByKey.computeIfAbsent(key) { AtomicInteger() }.incrementAndGet()
+        authFailures.poll()?.let { return respond(exchange, it, problem("INTERNAL_ERROR")) }
         var created = false
         val id =
             accounts.computeIfAbsent(key) {
@@ -100,10 +112,12 @@ class IdentityStubs : AutoCloseable {
 
     private fun profile(exchange: HttpExchange) {
         userCalls.incrementAndGet()
+        onCall?.invoke()
         if (delayMillis > 0) Thread.sleep(delayMillis)
         if (!authorized(exchange, userDecoder, "user.ai-profile:write")) return
         val failure = userFailures.poll()
         val userId = UUID.fromString(exchange.requestURI.path.substringAfterLast('/'))
+        userCallsById.computeIfAbsent(userId) { AtomicInteger() }.incrementAndGet()
         val (status, body) =
             when {
                 failure != null -> failure to problem("INTERNAL_ERROR")

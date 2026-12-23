@@ -11,6 +11,9 @@ import org.junit.jupiter.api.io.TempDir
 import org.springframework.boot.test.system.CapturedOutput
 import org.springframework.boot.test.system.OutputCaptureExtension
 import org.springframework.security.oauth2.jwt.JwtException
+import java.io.InputStream
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.net.URI
 import java.nio.file.Files
 import java.nio.file.Path
@@ -19,6 +22,7 @@ import java.time.Instant
 import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 @ExtendWith(OutputCaptureExtension::class)
 class ClientCredentialsTokenProviderTest {
@@ -240,9 +244,86 @@ class ClientCredentialsTokenProviderTest {
         tokens.invalidate("ai-gateway", "some-other-token")
         assertThat(tokens.token("ai-gateway")).isEqualTo(first)
 
+        clock.advance(Duration.ofSeconds(30))
         tokens.invalidate("ai-gateway", first)
         tokens.invalidate("unknown", first)
         assertThat(tokens.token("ai-gateway")).isNotEqualTo(first)
+    }
+
+    @Test
+    fun `repeated rejections replace a token at most once per reissue interval`(output: CapturedOutput) {
+        val tokens = provider()
+        val first = tokens.token("ai-gateway")
+
+        // Rejected right after issue: no new token request until 30 s after the first was issued.
+        tokens.invalidate("ai-gateway", first)
+        repeat(5) { assertThatThrownBy { tokens.token("ai-gateway") }.isInstanceOf(ServiceTokenUnavailable::class.java) }
+        assertThat(endpoint.attempts.get()).isEqualTo(1)
+
+        clock.advance(Duration.ofSeconds(30))
+        val second = tokens.token("ai-gateway")
+        assertThat(second).isNotEqualTo(first)
+        assertThat(endpoint.attempts.get()).isEqualTo(2)
+
+        // The replacement is rejected too: again at most one request in the next interval.
+        tokens.invalidate("ai-gateway", second)
+        clock.advance(Duration.ofSeconds(29))
+        assertThatThrownBy { tokens.token("ai-gateway") }.isInstanceOf(ServiceTokenUnavailable::class.java)
+        clock.advance(Duration.ofSeconds(1))
+        assertThat(tokens.token("ai-gateway")).isNotIn(first, second)
+        assertThat(endpoint.attempts.get()).isEqualTo(3)
+        assertThat(output.all).contains("Service token rejected by a resource server").doesNotContain(first).doesNotContain(second)
+    }
+
+    @Test
+    fun `a response body that breaks off fails closed and starts the backoff`(output: CapturedOutput) {
+        BrokenBodyServer().use { server ->
+            val tokens =
+                ClientCredentialsTokenProvider(
+                    clientId = CLIENT,
+                    key = endpoint.clientKey,
+                    tokenUri = URI.create(server.uri),
+                    assertionAudience = TestIssuer.issuer + "/oauth2/token",
+                    scopes = AI_AGENT_SCOPES,
+                    clock = clock,
+                    failureBackoff = Duration.ofSeconds(5),
+                )
+
+            val started = System.nanoTime()
+            assertThatThrownBy { tokens.token("ai-gateway") }.isInstanceOf(ServiceTokenUnavailable::class.java)
+            // Fails on the broken connection, not by waiting out the timeout.
+            assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofSeconds(4))
+            // Within the backoff the endpoint is not asked again.
+            assertThatThrownBy { tokens.token("ai-gateway") }.isInstanceOf(ServiceTokenUnavailable::class.java)
+            assertThat(server.connections.get()).isEqualTo(1)
+            assertThat(output.all).contains("TOKEN_ENDPOINT_UNREACHABLE").doesNotContain(BrokenBodyServer.PARTIAL)
+
+            clock.advance(Duration.ofSeconds(5))
+            assertThatThrownBy { tokens.token("ai-gateway") }.isInstanceOf(ServiceTokenUnavailable::class.java)
+            assertThat(server.connections.get()).isEqualTo(2)
+        }
+    }
+
+    @Test
+    fun `a stalled response body is cut off by the request timeout`(output: CapturedOutput) {
+        val tokens =
+            ClientCredentialsTokenProvider(
+                clientId = CLIENT,
+                key = endpoint.clientKey,
+                tokenUri = URI.create(endpoint.tokenUri),
+                assertionAudience = TestIssuer.issuer + "/oauth2/token",
+                scopes = AI_AGENT_SCOPES,
+                clock = clock,
+                timeout = Duration.ofMillis(500),
+            )
+        endpoint.stallResponses.set(1)
+        endpoint.stallMillis = 5_000
+
+        val started = System.nanoTime()
+        assertThatThrownBy { tokens.token("ai-gateway") }.isInstanceOf(ServiceTokenUnavailable::class.java)
+
+        assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofSeconds(3))
+        assertThat(output.all).contains("TOKEN_ENDPOINT_TIMEOUT")
     }
 
     @Test
@@ -317,5 +398,54 @@ class ClientCredentialsTokenProviderTest {
         @JvmStatic
         @AfterAll
         fun close() = endpoint.close()
+    }
+}
+
+/** Answers every connection with a 200 whose body breaks off: half the announced bytes, then the socket closes. */
+private class BrokenBodyServer : AutoCloseable {
+    private val socket = ServerSocket(0, 0, InetAddress.getLoopbackAddress())
+    val connections = AtomicInteger()
+    val uri = "http://127.0.0.1:${socket.localPort}/oauth2/token"
+
+    init {
+        Thread.ofVirtual().start {
+            while (!socket.isClosed) {
+                val client = runCatching { socket.accept() }.getOrNull() ?: break
+                connections.incrementAndGet()
+                client.use { connection ->
+                    connection.soTimeout = 2_000
+                    readRequest(connection.getInputStream())
+                    val head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n"
+                    connection.getOutputStream().apply {
+                        write((head + PARTIAL).toByteArray())
+                        flush()
+                    }
+                }
+            }
+        }
+    }
+
+    /** Reads the request head and its Content-Length body so the client is never cut off while sending. */
+    private fun readRequest(input: InputStream) {
+        val head = StringBuilder()
+        while (!head.endsWith("\r\n\r\n")) {
+            val next = input.read()
+            if (next < 0) return
+            head.append(next.toChar())
+        }
+        val length =
+            head
+                .lines()
+                .firstOrNull { it.startsWith("content-length:", ignoreCase = true) }
+                ?.substringAfter(':')
+                ?.trim()
+                ?.toIntOrNull() ?: 0
+        input.readNBytes(length)
+    }
+
+    override fun close() = socket.close()
+
+    companion object {
+        const val PARTIAL = "{\"access_token\":\"partial-body-marker"
     }
 }

@@ -7,6 +7,9 @@ import java.util.UUID
 /** Provisioning steps. ACCOUNT_PENDING → PROFILE_PENDING → READY; FAILED is terminal for the key. */
 enum class ProvisioningStatus { ACCOUNT_PENDING, PROFILE_PENDING, READY, FAILED }
 
+/** The remote step a FAILED key ended in. [PROFILE] leaves an auth-service AI account without a profile. */
+enum class ProvisioningStep { ACCOUNT, PROFILE }
+
 /** The approved profile an AI user is provisioned with (user-service `AiProfileUpsertRequest` subset). */
 data class AiProfileSpec(
     val approvedConfigVersion: Long,
@@ -28,6 +31,8 @@ data class AiUserProvisioning(
     val accountId: UUID?,
     val attempts: Int,
     val lastErrorCode: String?,
+    val forbiddenStreak: Int,
+    val failedStep: ProvisioningStep?,
     val nextAttemptAt: Instant,
     val createdAt: Instant,
     val updatedAt: Instant,
@@ -50,5 +55,11 @@ class ProvisioningProblem(
 
         /** A step could not complete now. Retrying with the same key resumes from the recorded step. */
         fun incomplete(retryAfterSeconds: Long) = ProvisioningProblem(503, "AI_PROVISIONING_INCOMPLETE", retryAfterSeconds)
+
+        /**
+         * The step keeps getting 403 (a scope or client registration problem). Automatic retries stopped; once
+         * the registration is fixed, repeating the same request resumes the key.
+         */
+        fun suspended() = ProvisioningProblem(503, "AI_PROVISIONING_SUSPENDED")
     }
 }

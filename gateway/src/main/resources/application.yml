@@ -36,6 +36,7 @@ ai:
       refresh-skew: 60s
       timeout: 5s
       failure-backoff: 5s
+      reissue-interval: 30s
       scopes:
         ai-agent-service: ai.task:read
     inference:

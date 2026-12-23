@@ -53,6 +53,7 @@ ai:
       refresh-skew: 60s
       timeout: 5s
       failure-backoff: 5s
+      reissue-interval: 30s
       scopes:
         ai-gateway: ai.inference:invoke
         auth-service: auth.ai-account:provision
@@ -64,6 +65,7 @@ ai:
       timeout: 5s
       retry-base: 10s
       retry-max: 10m
+      forbidden-retry-limit: 3
     task:
       ttl: 5m
       permit-ttl: 2s

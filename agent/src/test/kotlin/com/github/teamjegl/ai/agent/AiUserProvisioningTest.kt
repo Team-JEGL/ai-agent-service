@@ -74,8 +74,10 @@ class AiUserProvisioningTest
             // Rows left pending by earlier tests must not be picked up by this test's resume worker.
             AgentTestProperties
                 .migratorJdbc()
-                .sql("UPDATE ai_user_provisioning SET status = 'FAILED' WHERE status IN ('ACCOUNT_PENDING', 'PROFILE_PENDING')")
-                .update()
+                .sql(
+                    "UPDATE ai_user_provisioning SET status = 'FAILED', failed_step = 'ACCOUNT' " +
+                        "WHERE status IN ('ACCOUNT_PENDING', 'PROFILE_PENDING')",
+                ).update()
             gatewayStatus.set(200)
             // Client assertions are signed with the application clock; keep it at real time, and past any token
             // cached by an earlier test so each test starts with fresh token requests.
@@ -250,6 +252,158 @@ class AiUserProvisioningTest
         }
 
         @Test
+        fun `two resume workers never process the same row twice`() {
+            val keys = (1..6).map { "amc-u1:${ids.next()}" }
+            keys.forEach {
+                stubs.authFailures += 503
+                assertProblem(provision(it), 503, "AI_PROVISIONING_INCOMPLETE")
+            }
+            clock.advance(Duration.ofSeconds(11))
+            // Each remote call takes 5 s of application time. The second worker starts polling once the first is
+            // busy: a lease taken for the whole batch would run out under it, a per-row lease cannot.
+            val firstBusy = CountDownLatch(1)
+            stubs.onCall = {
+                synchronized(clock) { clock.advance(Duration.ofSeconds(5)) }
+                firstBusy.countDown()
+            }
+            stubs.delayMillis = 20
+            val start = CountDownLatch(1)
+
+            val leased =
+                Executors.newFixedThreadPool(2).use { executor ->
+                    val workers =
+                        listOf(start, firstBusy).map { ready ->
+                            executor.submit(
+                                Callable {
+                                    ready.await()
+                                    var total = 0
+                                    val deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos()
+                                    while (keys.any { key -> status(key)["status"].asString() != "READY" } &&
+                                        System.nanoTime() < deadline
+                                    ) {
+                                        total += provisioner.resumeDue()
+                                    }
+                                    total
+                                },
+                            )
+                        }
+                    start.countDown()
+                    workers.map { it.get() }
+                }
+
+            keys.forEach { assertThat(status(it)["status"].asString()).isEqualTo("READY") }
+            assertThat(leased.sum()).isEqualTo(keys.size)
+            keys.forEach { assertThat(stubs.authCallsByKey.getValue(it).get()).isEqualTo(2) }
+            assertThat(stubs.userCallsById).hasSize(keys.size)
+            assertThat(stubs.userCallsById.values.map { it.get() }).containsOnly(1)
+            assertThat(provisioner.rowLease).isGreaterThan(Duration.ofSeconds(20))
+        }
+
+        @Test
+        fun `a token response that stalls mid-body fails only its row and the worker moves on`(output: CapturedOutput) {
+            // An account-step row (auth-service token) is due before a profile-step row (user-service token).
+            val accountKey = "amc-u1:${ids.next()}"
+            val profileKey = "amc-u1:${ids.next()}"
+            val accountId = ids.next()
+            insertPending(accountKey, "ACCOUNT_PENDING", null, clock.instant().minusSeconds(2))
+            insertPending(profileKey, "PROFILE_PENDING", accountId, clock.instant().minusSeconds(1))
+            endpoint.stallResponses.set(1)
+
+            assertThat(provisioner.resumeDue()).isEqualTo(2)
+
+            val stalled = status(accountKey)
+            assertThat(stalled["status"].asString()).isEqualTo("ACCOUNT_PENDING")
+            assertThat(stalled["lastErrorCode"].asString()).isEqualTo("SERVICE_TOKEN_UNAVAILABLE")
+            assertThat(stubs.authCalls.get()).isZero()
+            assertThat(status(profileKey)["status"].asString()).isEqualTo("READY")
+            assertThat(stubs.profiles).containsKey(accountId)
+            assertThat(output.all).contains("TOKEN_ENDPOINT_TIMEOUT")
+        }
+
+        @Test
+        fun `a token response that stalls answers the admin API with 503 and is retried after the backoff`() {
+            val key = "amc-u1:${ids.next()}"
+            endpoint.stallResponses.set(1)
+
+            assertProblem(provision(key), 503, "AI_PROVISIONING_INCOMPLETE")
+            assertThat(status(key)["lastErrorCode"].asString()).isEqualTo("SERVICE_TOKEN_UNAVAILABLE")
+
+            clock.advance(Duration.ofSeconds(11))
+            assertThat(json(provision(key))["status"].asString()).isEqualTo("READY")
+        }
+
+        @Test
+        fun `a profile 404 is retried, not taken as a refusal`() {
+            val key = "amc-u1:${ids.next()}"
+            stubs.userFailures += 404
+
+            assertProblem(provision(key), 503, "AI_PROVISIONING_INCOMPLETE")
+            assertThat(status(key)["lastErrorCode"].asString()).isEqualTo("USER_STATUS_404")
+
+            clock.advance(Duration.ofSeconds(11))
+            assertThat(provisioner.resumeDue()).isEqualTo(1)
+            assertThat(status(key)["status"].asString()).isEqualTo("READY")
+        }
+
+        @Test
+        fun `a profile refusal after the account exists is reported for manual cleanup`(output: CapturedOutput) {
+            val key = "amc-u1:${ids.next()}"
+            stubs.userFailures += 400
+
+            assertProblem(provision(key), 409, "AI_PROVISIONING_REJECTED")
+
+            val failed = status(key)
+            assertThat(failed["status"].asString()).isEqualTo("FAILED")
+            assertThat(failed["failedStep"].asString()).isEqualTo("PROFILE")
+            assertThat(failed["lastErrorCode"].asString()).isEqualTo("INTERNAL_ERROR")
+            val accountId = stubs.accounts.getValue(key).toString()
+            assertThat(failed["userId"].asString()).isEqualTo(accountId)
+            assertThat(output.all).contains("account has no profile").contains(key).contains(accountId)
+        }
+
+        @Test
+        fun `an account refusal fails at the account step`() {
+            val key = "amc-u1:${ids.next()}"
+            stubs.authFailures += 422
+
+            assertProblem(provision(key), 409, "AI_PROVISIONING_REJECTED")
+
+            val failed = status(key)
+            assertThat(failed["failedStep"].asString()).isEqualTo("ACCOUNT")
+            assertThat(failed["userId"].isNull).isTrue()
+        }
+
+        @Test
+        fun `repeated 403 suspends automatic retries until the request is repeated`(output: CapturedOutput) {
+            val key = "amc-u1:${ids.next()}"
+            repeat(4) { stubs.userFailures += 403 }
+
+            assertProblem(provision(key), 503, "AI_PROVISIONING_INCOMPLETE")
+            // Second and third 403 from the resume worker (each after the token reissue interval).
+            repeat(2) {
+                clock.advance(Duration.ofSeconds(61))
+                assertThat(provisioner.resumeDue()).isEqualTo(1)
+            }
+            val suspended = status(key)
+            assertThat(suspended["status"].asString()).isEqualTo("PROFILE_PENDING")
+            assertThat(suspended["suspended"].asBoolean()).isTrue()
+            assertThat(suspended["lastErrorCode"].asString()).isEqualTo("USER_STATUS_403")
+            assertThat(output.all).contains("suspended after repeated 403")
+
+            // The worker leaves it alone however long it waits.
+            clock.advance(Duration.ofHours(1))
+            assertThat(provisioner.resumeDue()).isZero()
+            assertThat(stubs.userCalls.get()).isEqualTo(3)
+
+            // An operator repeats the request: still 403 → reported as suspended; fixed → completes.
+            assertProblem(provision(key), 503, "AI_PROVISIONING_SUSPENDED")
+            clock.advance(Duration.ofSeconds(31))
+            val resumed = json(provision(key))
+            assertThat(resumed["status"].asString()).isEqualTo("READY")
+            assertThat(resumed["suspended"].asBoolean()).isFalse()
+        }
+
+        @Test
         fun `a key reused with another profile and a permanent refusal are rejected`() {
             val key = "amc-u1:${ids.next()}"
             provision(key)
@@ -263,6 +417,8 @@ class AiUserProvisioningTest
             val failed = status(human)
             assertThat(failed["status"].asString()).isEqualTo("FAILED")
             assertThat(failed["lastErrorCode"].asString()).isEqualTo("USER_ACTOR_KIND_CONFLICT")
+            assertThat(failed["failedStep"].asString()).isEqualTo("PROFILE")
+            assertThat(failed["userId"].asString()).isEqualTo(stubs.accounts.getValue(human).toString())
 
             // FAILED keys are terminal: neither the worker nor a retry calls the services again.
             val calls = stubs.authCalls.get() + stubs.userCalls.get()
@@ -303,7 +459,12 @@ class AiUserProvisioningTest
             gatewayStatus.set(401)
             assertThat(gatewayClient.infer(call)).isEqualTo(InferenceResult.Failed(401, "AUTH_UNAUTHENTICATED"))
             gatewayStatus.set(200)
-            assertThat(gatewayClient.infer(call)).isInstanceOf(InferenceResult.Completed::class.java)
+            // The rejected token was issued moments ago: no new token before the reissue interval.
+            assertThat(gatewayClient.infer(call)).isEqualTo(InferenceResult.Failed(0, "SERVICE_TOKEN_UNAVAILABLE"))
+            assertThat(endpoint.requests.get()).isEqualTo(issued)
+            clock.advance(Duration.ofSeconds(30))
+            val later = call.copy(deadline = clock.instant().plusSeconds(30))
+            assertThat(gatewayClient.infer(later)).isInstanceOf(InferenceResult.Completed::class.java)
             assertThat(endpoint.requests.get()).isEqualTo(issued + 1)
         }
 
@@ -338,6 +499,27 @@ class AiUserProvisioningTest
                 mapOf("provisioningKey" to key, "approvedConfigVersion" to 1, "nickname" to nickname, "bio" to "Answers questions"),
             ),
         )
+
+        private fun insertPending(
+            key: String,
+            status: String,
+            accountId: UUID?,
+            due: Instant,
+        ) {
+            AgentTestProperties
+                .migratorJdbc()
+                .sql(
+                    """
+                    INSERT INTO ai_user_provisioning (provisioning_key, approved_config_version, nickname, bio, status,
+                        account_id, next_attempt_at, created_at, updated_at)
+                    VALUES (:key, 1, 'helper_ai', 'Answers questions', :status, :account, :due, :due, :due)
+                    """.trimIndent(),
+                ).param("key", key)
+                .param("status", status)
+                .param("account", accountId)
+                .param("due", due.atOffset(java.time.ZoneOffset.UTC))
+                .update()
+        }
 
         private fun status(key: String) = json(send("GET", "/api/v1/admin/ai/user-provisionings?provisioningKey=${encode(key)}"))
 
@@ -423,6 +605,8 @@ class AiUserProvisioningTest
                 val directory = Files.createTempDirectory("ai-agent-client")
                 registry.add("ai.agent.service-client.jwk") { endpoint.writeClientJwk(directory).toString() }
                 registry.add("ai.agent.service-client.token-uri") { endpoint.tokenUri }
+                // Short enough that a stalled token response fails fast in tests.
+                registry.add("ai.agent.service-client.timeout") { "1s" }
                 registry.add("ai.agent.provisioning.auth-base-url") { stubs.baseUrl }
                 registry.add("ai.agent.provisioning.user-base-url") { stubs.baseUrl }
                 registry.add("ai.agent.provisioning.resume-delay-ms") { 3_600_000 }

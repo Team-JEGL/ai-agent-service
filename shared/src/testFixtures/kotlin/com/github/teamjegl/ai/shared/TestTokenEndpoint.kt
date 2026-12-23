@@ -44,6 +44,11 @@ class TestTokenEndpoint(
 
     @Volatile var delayMillis: Long = 0
 
+    /** The next this-many 200 answers send their headers and half their body, then stall for [stallMillis]. */
+    val stallResponses = AtomicInteger()
+
+    @Volatile var stallMillis: Long = DEFAULT_STALL_MILLIS
+
     private val server =
         HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
             executor = Executors.newVirtualThreadPerTaskExecutor()
@@ -64,6 +69,8 @@ class TestTokenEndpoint(
         rawBody = null
         lifetimeSeconds = DEFAULT_LIFETIME_SECONDS
         delayMillis = 0
+        stallResponses.set(0)
+        stallMillis = DEFAULT_STALL_MILLIS
         requests.set(0)
         attempts.set(0)
     }
@@ -126,7 +133,16 @@ class TestTokenEndpoint(
         val bytes = body.toByteArray()
         exchange.responseHeaders.set("Content-Type", "application/json")
         exchange.sendResponseHeaders(status, bytes.size.toLong())
-        exchange.responseBody.use { it.write(bytes) }
+        val stall = status == 200 && stallResponses.getAndUpdate { maxOf(0, it - 1) } > 0
+        if (!stall) {
+            exchange.responseBody.use { it.write(bytes) }
+            return
+        }
+        // Announce the full length, send part of it, then stall.
+        exchange.responseBody.write(bytes, 0, bytes.size / 2)
+        exchange.responseBody.flush()
+        Thread.sleep(stallMillis)
+        runCatching { exchange.responseBody.close() }
     }
 
     private fun parse(body: String): Map<String, String> =
@@ -140,6 +156,7 @@ class TestTokenEndpoint(
 
     companion object {
         const val DEFAULT_LIFETIME_SECONDS = 300L
+        const val DEFAULT_STALL_MILLIS = 3_000L
 
         /** Scope → audience, as registered for the AI clients in auth-service (D-V41-42·43). */
         val AI_SCOPES =

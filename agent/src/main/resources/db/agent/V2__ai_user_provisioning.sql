@@ -8,6 +8,10 @@ CREATE TABLE ai_user_provisioning (
     status TEXT NOT NULL CHECK (status IN ('ACCOUNT_PENDING', 'PROFILE_PENDING', 'READY', 'FAILED')),
     account_id UUID UNIQUE,
     attempts INT NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    -- Consecutive 403 answers for the current step; at the configured limit the resume worker stops retrying.
+    forbidden_streak INT NOT NULL DEFAULT 0 CHECK (forbidden_streak >= 0),
+    -- The step a FAILED row ended in. PROFILE means auth-service holds an AI account without a profile.
+    failed_step TEXT CHECK (failed_step IN ('ACCOUNT', 'PROFILE')),
     last_error_code TEXT,
     next_attempt_at TIMESTAMPTZ NOT NULL,
     created_at TIMESTAMPTZ NOT NULL,
@@ -15,7 +19,8 @@ CREATE TABLE ai_user_provisioning (
     ready_at TIMESTAMPTZ,
     CHECK (status <> 'ACCOUNT_PENDING' OR account_id IS NULL),
     CHECK (status NOT IN ('PROFILE_PENDING', 'READY') OR account_id IS NOT NULL),
-    CHECK ((status = 'READY') = (ready_at IS NOT NULL))
+    CHECK ((status = 'READY') = (ready_at IS NOT NULL)),
+    CHECK ((status = 'FAILED') = (failed_step IS NOT NULL))
 );
 
 CREATE INDEX ai_user_provisioning_due_idx

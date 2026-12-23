@@ -1,5 +1,6 @@
 package com.github.teamjegl.ai.shared
 
+import com.nimbusds.jose.JOSEException
 import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.JWSHeader
 import com.nimbusds.jose.crypto.RSASSASigner
@@ -16,7 +17,7 @@ import java.net.URI
 import java.net.URLEncoder
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
-import java.net.http.HttpResponse
+import java.net.http.HttpTimeoutException
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
@@ -32,7 +33,9 @@ import kotlin.concurrent.withLock
  * Outbound SAS client settings (D-V41-27, AUTH_INTERFACE §7). [jwk] is the path of a mounted private RSA JWK
  * (`private_key_jwt`); only its public half belongs at the client's registered `jwks-uri`. Blank [jwk] keeps
  * the service on [ServiceTokenProvider.UNCONFIGURED], so every outbound call fails closed.
- * [scopes] maps each target audience to the single service scope requested for it.
+ * [scopes] maps each target audience to the single service scope requested for it. [timeout] bounds a whole token
+ * request including its response body. [reissueInterval] is the least time between issuing a token and replacing it
+ * because a resource server rejected it (401), so a persistent 401 cannot drive the token endpoint at request rate.
  */
 data class ServiceClientProperties(
     val clientId: String = "",
@@ -42,6 +45,7 @@ data class ServiceClientProperties(
     val refreshSkew: Duration = Duration.ofSeconds(60),
     val timeout: Duration = Duration.ofSeconds(5),
     val failureBackoff: Duration = Duration.ofSeconds(5),
+    val reissueInterval: Duration = Duration.ofSeconds(30),
 ) {
     val configured: Boolean get() = jwk.isNotBlank()
 
@@ -60,9 +64,11 @@ internal class TokenIssueFailure(
  *   (at most half its lifetime) or after [invalidate].
  * - Single flight: concurrent callers for one audience wait for one token request; audiences do not block
  *   each other.
- * - Fail closed: any endpoint or response problem raises [ServiceTokenUnavailable]. A still-valid cached token
- *   keeps serving while a refresh fails; after a failure the endpoint is not asked again for
- *   [ServiceClientProperties.failureBackoff].
+ * - Fail closed: any endpoint, response or signing problem — including a body that breaks off or stalls past
+ *   [ServiceClientProperties.timeout] — raises [ServiceTokenUnavailable]. A still-valid cached token keeps serving
+ *   while a refresh fails; after a failure the endpoint is not asked again for [ServiceClientProperties.failureBackoff].
+ * - A token dropped by [invalidate] is replaced no sooner than [ServiceClientProperties.reissueInterval] after it
+ *   was issued; until then calls fail closed. A persistent 401 thus costs at most one token request per interval.
  * - Tokens, assertions and response bodies never reach logs, exception messages or `toString`.
  */
 class ClientCredentialsTokenProvider(
@@ -75,13 +81,14 @@ class ClientCredentialsTokenProvider(
     private val refreshSkew: Duration = Duration.ofSeconds(60),
     private val timeout: Duration = Duration.ofSeconds(5),
     private val failureBackoff: Duration = Duration.ofSeconds(5),
-    private val http: HttpClient = defaultClient(timeout),
+    private val reissueInterval: Duration = Duration.ofSeconds(30),
 ) : ServiceTokenProvider {
+    private val http: HttpClient = defaultClient(timeout)
     private val slots = scopes.mapValues { (_, scope) -> Slot(scope) }
 
     init {
         require(clientId.isNotBlank()) { "client id is required" }
-        require(!refreshSkew.isNegative && !failureBackoff.isNegative && timeout > Duration.ZERO)
+        require(!refreshSkew.isNegative && !failureBackoff.isNegative && !reissueInterval.isNegative && timeout > Duration.ZERO)
         require(tokenUri.isAbsolute && tokenUri.userInfo == null && tokenUri.query == null) { "invalid token URI" }
         require(slots.isNotEmpty() && slots.values.all { SCOPE.matches(it.scope) }) { "one valid scope per audience is required" }
         require(key.isPrivate && key.size() >= MINIMUM_KEY_BITS && !key.keyID.isNullOrBlank()) {
@@ -100,7 +107,18 @@ class ClientCredentialsTokenProvider(
         token: String,
     ) {
         val slot = slots[audience] ?: return
-        slot.lock.withLock { if (slot.cached?.value == token) slot.cached = null }
+        slot.lock.withLock {
+            val cached = slot.cached?.takeIf { it.value == token } ?: return
+            slot.cached = null
+            val earliest = cached.issuedAt.plus(reissueInterval)
+            slot.retryAt = slot.retryAt?.let { maxOf(it, earliest) } ?: earliest
+            logger.warn(
+                "Service token rejected by a resource server: client={} audience={} reissueNotBefore={}",
+                clientId,
+                audience,
+                earliest,
+            )
+        }
     }
 
     private fun refresh(
@@ -156,27 +174,27 @@ class ClientCredentialsTokenProvider(
                 .header("Accept", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(form))
                 .build()
-        val body = send(request)
-        if (body.size > MAXIMUM_RESPONSE_BYTES) throw TokenIssueFailure("TOKEN_RESPONSE_TOO_LARGE")
-        return parse(read(body), scope, now) ?: throw TokenIssueFailure("TOKEN_RESPONSE_UNUSABLE")
+        val response = send(request)
+        if (response.status !in SUCCESS) throw TokenIssueFailure("TOKEN_ENDPOINT_STATUS_${response.status}")
+        if (response.tooLarge) throw TokenIssueFailure("TOKEN_RESPONSE_TOO_LARGE")
+        return parse(read(response.body), scope, now) ?: throw TokenIssueFailure("TOKEN_RESPONSE_UNUSABLE")
     }
 
-    /** Reads at most one byte past the response cap of a 2xx answer. Error bodies are never read. */
-    private fun send(request: HttpRequest): ByteArray {
-        val response =
-            try {
-                http.send(request, HttpResponse.BodyHandlers.ofInputStream())
-            } catch (_: IOException) {
-                throw TokenIssueFailure("TOKEN_ENDPOINT_UNREACHABLE")
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                throw TokenIssueFailure("TOKEN_REQUEST_INTERRUPTED")
-            }
-        return response.body().use { stream ->
-            if (response.statusCode() !in SUCCESS) throw TokenIssueFailure("TOKEN_ENDPOINT_STATUS_${response.statusCode()}")
-            stream.readNBytes(MAXIMUM_RESPONSE_BYTES + 1)
+    /**
+     * Sends the token request and reads at most one byte past the response cap of a 2xx answer, all within
+     * [timeout]. Error bodies are never read. A connection or body that fails or stalls becomes a [TokenIssueFailure].
+     */
+    private fun send(request: HttpRequest): BoundedResponse =
+        try {
+            BoundedHttp.send(http, request, timeout, MAXIMUM_RESPONSE_BYTES) { it in SUCCESS }
+        } catch (_: HttpTimeoutException) {
+            throw TokenIssueFailure("TOKEN_ENDPOINT_TIMEOUT")
+        } catch (_: IOException) {
+            throw TokenIssueFailure("TOKEN_ENDPOINT_UNREACHABLE")
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw TokenIssueFailure("TOKEN_REQUEST_INTERRUPTED")
         }
-    }
 
     // Parse failures carry no cause: parser messages can quote the response, which holds the token.
     @Suppress("SwallowedException")
@@ -202,7 +220,7 @@ class ClientCredentialsTokenProvider(
         if (value == null || seconds == null || !usable) return null
         val validity = Duration.ofSeconds(seconds)
         val expiresAt = now.plus(validity)
-        return Cached(value, expiresAt.minus(minOf(refreshSkew, validity.dividedBy(2))), expiresAt)
+        return Cached(value, now, expiresAt.minus(minOf(refreshSkew, validity.dividedBy(2))), expiresAt)
     }
 
     private fun assertion(now: Instant): String {
@@ -217,7 +235,12 @@ class ClientCredentialsTokenProvider(
                 .jwtID(UUID.randomUUID().toString())
                 .build()
         val header = JWSHeader.Builder(JWSAlgorithm.RS256).keyID(key.keyID).build()
-        return SignedJWT(header, claims).apply { sign(RSASSASigner(key)) }.serialize()
+        return try {
+            SignedJWT(header, claims).apply { sign(RSASSASigner(key)) }.serialize()
+        } catch (_: JOSEException) {
+            // The signer's message may describe the key; only a fixed code leaves this method.
+            throw TokenIssueFailure("CLIENT_ASSERTION_FAILED")
+        }
     }
 
     private class Slot(
@@ -232,6 +255,7 @@ class ClientCredentialsTokenProvider(
 
     private class Cached(
         val value: String,
+        val issuedAt: Instant,
         val refreshAt: Instant,
         val expiresAt: Instant,
     ) {
@@ -293,6 +317,7 @@ class ClientCredentialsTokenProvider(
                 refreshSkew = properties.refreshSkew,
                 timeout = properties.timeout,
                 failureBackoff = properties.failureBackoff,
+                reissueInterval = properties.reissueInterval,
             )
         }
 

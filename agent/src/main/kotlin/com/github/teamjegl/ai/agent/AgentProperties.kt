@@ -64,7 +64,8 @@ data class AgentProperties(
 
     /**
      * AMC-U1 AI user provisioning through auth-service and user-service internal APIs. Incomplete provisioning
-     * is resumed with backoff between [retryBase] and [retryMax].
+     * is resumed with backoff between [retryBase] and [retryMax]. After [forbiddenRetryLimit] consecutive 403
+     * answers a key is suspended: the resume worker skips it until an operator repeats the request.
      */
     data class Provisioning(
         val authBaseUrl: String = "http://localhost:8082",
@@ -73,9 +74,10 @@ data class AgentProperties(
         val retryBase: Duration = Duration.ofSeconds(10),
         val retryMax: Duration = Duration.ofMinutes(10),
         val batchSize: Int = 20,
+        val forbiddenRetryLimit: Int = 3,
     ) {
         init {
-            require(retryBase > Duration.ZERO && retryMax >= retryBase && batchSize > 0)
+            require(retryBase > Duration.ZERO && retryMax >= retryBase && batchSize > 0 && forbiddenRetryLimit > 0)
         }
     }
 

@@ -1,6 +1,8 @@
 package com.github.teamjegl.ai.agent.provisioning
 
 import com.github.teamjegl.ai.agent.AgentProperties
+import com.github.teamjegl.ai.shared.BoundedHttp
+import com.github.teamjegl.ai.shared.BoundedResponse
 import com.github.teamjegl.ai.shared.ServiceTokenProvider
 import com.github.teamjegl.ai.shared.ServiceTokenUnavailable
 import com.github.teamjegl.ai.shared.parseUuid7
@@ -13,7 +15,7 @@ import java.net.URI
 import java.net.URLEncoder
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
-import java.net.http.HttpResponse
+import java.net.http.HttpTimeoutException
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 
@@ -23,21 +25,41 @@ sealed interface StepResult {
         val accountId: UUID,
     ) : StepResult
 
-    /** Worth retrying with the same key: token, network, 401/403/429/5xx or an unreadable answer. */
+    /**
+     * Worth retrying with the same key: no token, network or timeout, 401/403/404/429/5xx or an unreadable answer.
+     * [streak] says how the answer affects the count of consecutive 403s.
+     */
     data class Retry(
         val code: String,
+        val streak: ForbiddenStreak = ForbiddenStreak.RESET,
     ) : StepResult
 
-    /** A definite refusal (400/404/409/412/422): the same request will not succeed. */
+    /** A definite refusal (400/409/412/422): the same request will not succeed. */
     data class Rejected(
         val code: String,
     ) : StepResult
 }
 
+/** How one retryable outcome changes a key's consecutive-403 count. */
+enum class ForbiddenStreak {
+    /** The service answered something other than 403. */
+    RESET,
+
+    /** No answer from the service (no token, network, timeout): the count stays as it is. */
+    KEEP,
+
+    /** The service answered 403. */
+    INCREMENT,
+}
+
 /**
  * auth-service `POST /api/v1/internal/ai-accounts` and user-service `PUT /api/v1/internal/ai-profiles/{userId}`
- * with `svc-ai-agent` service tokens (audiences `auth-service` and `user-service`). Redirects are not followed and
+ * with `svc-ai-agent` service tokens (audiences `auth-service` and `user-service`). Redirects are not followed,
+ * each exchange including its body must finish within the provisioning timeout, bodies are capped at 64 KiB and
  * error bodies are read only for their `code`.
+ *
+ * 404 is retried rather than taken as a refusal: a misrouted proxy or a missing deployment answers 404 too, and
+ * failing the key at the profile step would leave an auth-service account without a profile.
  */
 @Component
 class IdentityClient(
@@ -111,34 +133,62 @@ class IdentityClient(
             try {
                 tokens.token(audience)
             } catch (_: ServiceTokenUnavailable) {
-                return StepResult.Retry("SERVICE_TOKEN_UNAVAILABLE")
+                return StepResult.Retry("SERVICE_TOKEN_UNAVAILABLE", ForbiddenStreak.KEEP)
             }
-        val response = send(builder.header("Authorization", "Bearer $token").build()) ?: return StepResult.Retry("${prefix}_UNREACHABLE")
-        val status = response.statusCode()
-        if (status == UNAUTHORIZED) tokens.invalidate(audience, token)
-        val json = read(response.body())
+        return when (val sent = send(builder.header("Authorization", "Bearer $token").build())) {
+            is Sent.Answer -> answer(audience, prefix, token, sent.response, success)
+            Sent.Timeout -> StepResult.Retry("${prefix}_TIMEOUT", ForbiddenStreak.KEEP)
+            Sent.Unreachable -> StepResult.Retry("${prefix}_UNREACHABLE", ForbiddenStreak.KEEP)
+        }
+    }
+
+    private fun answer(
+        audience: String,
+        prefix: String,
+        token: String,
+        response: BoundedResponse,
+        success: (JsonNode) -> StepResult,
+    ): StepResult {
+        val status = response.status
+        // 401: the token was refused. 403: it may predate a scope fix. Either way the next call gets a new token,
+        // and the provider replaces a token no sooner than its reissue interval after issuing it.
+        if (status == UNAUTHORIZED || status == FORBIDDEN) tokens.invalidate(audience, token)
+        val json = if (response.tooLarge) null else read(response.body)
         return when (status) {
             in SUCCESS -> json?.let(success) ?: StepResult.Retry("${prefix}_RESPONSE_INVALID")
             in REJECTED -> StepResult.Rejected(json?.text("code")?.takeIf(CODE::matches) ?: "${prefix}_REJECTED_$status")
+            FORBIDDEN -> StepResult.Retry("${prefix}_STATUS_$status", ForbiddenStreak.INCREMENT)
             else -> StepResult.Retry("${prefix}_STATUS_$status")
         }
     }
 
-    private fun send(request: HttpRequest): HttpResponse<String>? =
+    private sealed interface Sent {
+        class Answer(
+            val response: BoundedResponse,
+        ) : Sent
+
+        data object Timeout : Sent
+
+        data object Unreachable : Sent
+    }
+
+    private fun send(request: HttpRequest): Sent =
         try {
-            http.send(request, HttpResponse.BodyHandlers.ofString())
+            Sent.Answer(BoundedHttp.send(http, request, settings.timeout, MAXIMUM_BODY))
+        } catch (_: HttpTimeoutException) {
+            Sent.Timeout
         } catch (_: IOException) {
-            null
+            Sent.Unreachable
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
-            null
+            Sent.Unreachable
         }
 
     // Parse failures carry no cause or message: they could quote the remote body.
     @Suppress("SwallowedException")
-    private fun read(body: String?): JsonNode? =
+    private fun read(body: ByteArray): JsonNode? =
         try {
-            body?.takeIf { it.length <= MAXIMUM_BODY }?.let(mapper::readTree)?.takeIf { it.isObject }
+            mapper.readTree(body)?.takeIf { it.isObject }
         } catch (_: JacksonException) {
             null
         }
@@ -149,9 +199,10 @@ class IdentityClient(
         const val AUTH_AUDIENCE = "auth-service"
         const val USER_AUDIENCE = "user-service"
         const val UNAUTHORIZED = 401
+        const val FORBIDDEN = 403
         const val MAXIMUM_BODY = 64 * 1024
         val SUCCESS = setOf(200, 201)
-        val REJECTED = setOf(400, 404, 409, 412, 422)
+        val REJECTED = setOf(400, 409, 412, 422)
         val CODE = Regex("^[A-Z][A-Z0-9_]{0,63}$")
     }
 }

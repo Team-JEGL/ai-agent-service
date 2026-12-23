@@ -55,6 +55,8 @@ class ProvisioningController(
             "nickname" to row.profile.nickname,
             "attempts" to row.attempts,
             "lastErrorCode" to row.lastErrorCode,
+            "suspended" to provisioner.suspended(row),
+            "failedStep" to row.failedStep?.name,
             "nextAttemptAt" to row.nextAttemptAt.toString(),
             "readyAt" to row.readyAt?.toString(),
         )

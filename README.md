@@ -49,7 +49,9 @@ Agent와 Gateway는 서로, 그리고 auth·user 내부 API를 호출할 때 aut
 
 - `private_key_jwt`(RFC 7523)로 클라이언트를 인증합니다. assertion의 `aud`는 항상 `<issuer>/oauth2/token`이고 수명은 1분입니다. 개인 RSA JWK(`kid` 필수, 2048비트 이상)는 비밀 저장소에서 파일로 마운트하고, 공개키만 등록된 `jwks-uri`에 게시합니다.
 - audience마다 토큰 하나를 캐시하고, 만료 60초 전(수명이 짧으면 수명의 절반 시점)에 갱신합니다. 같은 audience로 동시에 들어온 요청은 토큰 요청 한 번을 기다려 함께 씁니다(single-flight). 다른 audience끼리는 서로 막지 않습니다.
-- 닫힌 실패(fail-closed): 토큰 엔드포인트 오류, 응답 이상(2xx 외 상태, 64KiB 초과, `Bearer`가 아닌 형식, b64token이 아닌 값, `expires_in` 누락, 요청과 다른 scope)이면 `ServiceTokenUnavailable`을 던지고 호출을 보내지 않습니다. 갱신에 실패해도 아직 5초 넘게 유효한 토큰은 계속 쓰고, 실패한 뒤에는 `failure-backoff`(기본 5초) 동안 엔드포인트에 다시 요청하지 않습니다. 리소스 서버가 401을 돌려주면 그 토큰을 캐시에서 지웁니다.
+- 닫힌 실패(fail-closed): 토큰 엔드포인트 오류, 응답 이상(2xx 외 상태, 64KiB 초과, `Bearer`가 아닌 형식, b64token이 아닌 값, `expires_in` 누락, 요청과 다른 scope), 응답 본문을 읽다 연결이 끊기거나 멈춘 경우, assertion 서명 실패이면 `ServiceTokenUnavailable`을 던지고 호출을 보내지 않습니다. 갱신에 실패해도 아직 5초 넘게 유효한 토큰은 계속 쓰고, 실패한 뒤에는 `failure-backoff`(기본 5초) 동안 엔드포인트에 다시 요청하지 않습니다.
+- `timeout`(기본 5초)은 연결부터 응답 본문을 다 읽을 때까지 토큰 요청 전체에 걸립니다. JDK `HttpRequest.timeout`은 응답 헤더까지만 적용되므로, 본문을 보내다 멈춘 엔드포인트가 audience 잠금을 쥔 채 호출자를 붙잡지 못하게 전체 기한을 따로 겁니다(`BoundedHttp`). auth·user 내부 API 호출도 같은 방식으로 `provisioning.timeout` 안에 본문까지 읽고, 본문은 64KiB까지만 읽습니다.
+- 리소스 서버가 401을 돌려주면 그 토큰을 캐시에서 지웁니다. 새 토큰은 지운 토큰을 발급한 지 `reissue-interval`(기본 30초)이 지나야 요청하고, 그 전에는 닫힌 상태로 실패합니다. 그래서 401이 계속되더라도 토큰 재발급은 audience마다 30초에 한 번을 넘지 않습니다. 키 교체처럼 오래된 토큰이 거부되는 경우에는 바로 재발급합니다.
 - 토큰, assertion, 응답 본문은 로그·예외 메시지·`toString`에 남기지 않습니다. 실패 로그에는 클라이언트, audience, 고정 사유 코드만 기록합니다. 리다이렉트는 따라가지 않습니다.
 - JWK 경로를 지정하지 않으면 기존처럼 모든 외부 호출이 닫힌 상태로 실패합니다(`ServiceTokenProvider.UNCONFIGURED`).
 
@@ -63,7 +65,39 @@ Agent와 Gateway는 서로, 그리고 auth·user 내부 API를 호출할 때 aut
 2. auth-service `POST /api/v1/internal/ai-accounts`(`provisioningKey` 멱등) → `accountId`를 저장합니다(`PROFILE_PENDING`).
 3. user-service `PUT /api/v1/internal/ai-profiles/{accountId}`(`approvedConfigVersion` 멱등) → 응답의 `ready=true`·`actorKind=AI`·버전을 확인하고 `READY`로 바꿉니다.
 
-원격 호출 동안 DB 트랜잭션을 잡지 않으며, 단계가 끝날 때마다 저장합니다. 토큰을 얻지 못했거나 네트워크 오류, 401·403·429·5xx, 해석할 수 없는 응답이면 실패 코드와 다음 시도 시각(10초부터 두 배씩, 최대 10분)을 기록하고 503 `AI_PROVISIONING_INCOMPLETE`(`Retry-After`)를 돌려줍니다. 같은 요청을 다시 보내거나 재개 작업(`ai.agent.provisioning.resume-delay-ms`, 기본 15초)이 기록된 단계부터 이어서 처리합니다. 재개 작업은 행을 임대(lease)해서 여러 인스턴스가 같은 행을 동시에 처리하지 않게 합니다. 400·404·409·412·422는 확정 거부로 보고 키를 `FAILED`로 끝냅니다(409 `AI_PROVISIONING_REJECTED`). 동시 요청이 겹쳐도 두 원격 API가 멱등이고 상태 전이가 조건부라서 계정은 하나만 생깁니다.
+원격 호출 동안 DB 트랜잭션을 잡지 않으며, 단계가 끝날 때마다 저장합니다. 동시 요청이 겹쳐도 두 원격 API가 멱등이고 상태 전이가 조건부라서 계정은 하나만 생깁니다.
+
+| 결과 | 분류 | 처리 |
+| --- | --- | --- |
+| 토큰 없음(`SERVICE_TOKEN_UNAVAILABLE`), 연결 실패·시간 초과(`*_UNREACHABLE`, `*_TIMEOUT`), 401, 404, 429, 5xx, 해석할 수 없는 응답 | 일시 실패 | 실패 코드와 다음 시도 시각(10초부터 두 배씩, 최대 10분)을 기록하고 503 `AI_PROVISIONING_INCOMPLETE`(`Retry-After`) |
+| 403 | 일시 실패, 상한 있음 | 같은 단계에서 403이 `forbidden-retry-limit`(기본 3)번 연달아 나오면 재개 작업이 더는 재시도하지 않습니다(`suspended=true`, 503 `AI_PROVISIONING_SUSPENDED`) |
+| 400, 409, 412, 422 | 확정 거부 | 키를 `FAILED`로 끝내고 실패한 단계를 `failedStep`에 남깁니다(409 `AI_PROVISIONING_REJECTED`) |
+
+- 404는 라우팅·프록시 설정 오류나 배포 누락에서도 나오므로 확정 거부로 보지 않습니다. 프로필 단계에서 404를 확정 거부로 처리하면 계정만 남기 때문입니다.
+- 403은 대부분 scope나 클라이언트 등록 오류라서 무한 재시도해도 풀리지 않습니다. 그렇다고 확정 실패로 끝내면 프로필 단계에서 계정만 남고, 설정을 고친 뒤에도 새 키로 계정을 하나 더 만들어야 합니다. 그래서 재시도에 상한을 두고, 상한에 이르면 키를 진행 중 상태로 멈춰 둡니다(suspended). 운영자가 설정을 고친 뒤 같은 요청을 다시 보내면 그 단계부터 이어서 처리합니다. 403을 받으면 토큰도 버려서, 고친 scope가 담긴 새 토큰을 받게 합니다(재발급 간격 30초 적용). 토큰을 얻지 못했거나 연결되지 않은 시도는 403 연속 횟수를 늘리지도 초기화하지도 않습니다.
+
+재개 작업(`ai.agent.provisioning.resume-delay-ms`, 기본 15초)은 한 번에 최대 `batch-size`(기본 20)행을 처리하되, **행을 하나씩** 임대합니다. 처리할 행 하나를 `FOR UPDATE SKIP LOCKED`로 골라 `next_attempt_at`을 임대 만료 시각으로 미루고, 그 행을 끝낸 다음에 다음 행을 임대합니다. 임대 기간은 한 행의 최악 처리 시간보다 깁니다: `(토큰 timeout × 2 + provisioning.timeout) × 2단계 + 30초`이며, 기본값으로 60초입니다(토큰 요청은 같은 audience의 다른 요청을 기다린 뒤 자기 요청을 보낼 수 있어 2배로 잡습니다). 계정 단계가 끝나도 임대는 유지되고, 관리자 요청으로 새로 만든 행도 같은 기간 동안 재개 작업이 가져가지 않습니다. 한 행이 실패해도(토큰을 못 얻은 경우 포함) 그 행만 일시 실패로 기록하고 다음 행을 계속 처리합니다. 따라서 여러 인스턴스가 동시에 돌아도 같은 행을 중복 처리하지 않습니다.
+
+### 계정만 남은 경우의 수동 정리
+
+계정을 만든 뒤 프로필 단계가 확정 거부되면(예: 409 `USER_ACTOR_KIND_CONFLICT`, 400) auth-service에는 프로필 없는 ACTIVE AI 계정이 남습니다. 이 서비스는 계정을 자동으로 삭제하지 않습니다. 해당 키는 `status=FAILED`, `failedStep=PROFILE`, `userId`(= 남은 계정 ID)로 조회되고, 다음 ERROR 로그가 남습니다(비밀값 없음): `AI user provisioning failed after the account was created; account has no profile: key=… accountId=… code=…`.
+
+1. 대상 찾기: `GET /api/v1/admin/ai/user-provisionings?provisioningKey=…`, 또는 DB에서 `SELECT provisioning_key, account_id, last_error_code, updated_at FROM ai_user_provisioning WHERE status = 'FAILED' AND failed_step = 'PROFILE';`
+2. 원인 확인: `lastErrorCode`로 user-service에서 거부한 이유를 확인합니다(같은 ID의 사람 사용자, 설정 버전 충돌 등).
+3. 계정 정리: auth-service 운영 절차에 따라 남은 `accountId`를 비활성화하거나 삭제합니다. 이 계정은 에이전트 등록에 쓸 수 없습니다(READY가 아니므로 409 `AI_USER_NOT_PROVISIONED`).
+4. 다시 만들기: 원인을 고친 뒤 **새** `provisioningKey`로 요청합니다. `FAILED` 키는 다시 진행되지 않습니다.
+5. 처리 내역(키, 계정 ID, 조치)을 운영 기록에 남깁니다.
+
+### 운영 알림 기준
+
+| 신호 | 기준 | 의미와 조치 |
+| --- | --- | --- |
+| ERROR `account has no profile` / `failed_step = 'PROFILE'` 행 | 1건 이상이면 즉시 | 프로필 없는 계정이 남았습니다. 위 수동 정리 절차를 따릅니다 |
+| ERROR `suspended after repeated 403` / 조회 결과 `suspended=true` | 1건 이상이면 즉시 | `svc-ai-agent`의 scope·클라이언트 등록(`auth.ai-account:provision`, `user.ai-profile:write`)을 확인하고 고친 뒤 같은 요청을 다시 보냅니다 |
+| WARN `Service token rejected by a resource server` | 같은 audience에서 5분 동안 3회 이상 | 리소스 서버가 토큰을 계속 거부합니다(발급자·audience·키 설정 불일치). 재발급은 30초에 한 번으로 제한되므로 그동안 호출은 닫힌 상태로 실패합니다 |
+| WARN `Service token request failed` | 같은 audience에서 5분 넘게 계속 | 토큰 엔드포인트 장애나 클라이언트 키 문제입니다. `reason`(`TOKEN_ENDPOINT_STATUS_*`, `TOKEN_ENDPOINT_TIMEOUT`, `TOKEN_ENDPOINT_UNREACHABLE`, `CLIENT_ASSERTION_FAILED` 등)을 봅니다 |
+| `ACCOUNT_PENDING`·`PROFILE_PENDING` 행의 `attempts` | 6 이상(약 10분 넘게 미완료) | 원격 서비스 장애나 라우팅 오류(`*_STATUS_404`)일 수 있습니다. `lastErrorCode`를 확인합니다 |
+| ERROR `AI user provisioning resume failed` | 1건 이상 | 예상하지 못한 오류(DB 등)입니다. 해당 행은 임대가 끝나면 다시 시도됩니다 |
 
 ## 실행
 
