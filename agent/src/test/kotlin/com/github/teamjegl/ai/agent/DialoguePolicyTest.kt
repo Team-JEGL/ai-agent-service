@@ -14,6 +14,7 @@ import com.github.teamjegl.ai.agent.infodesk.KeeperRole
 import com.github.teamjegl.ai.agent.infodesk.VillagePhase
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
+import org.assertj.core.api.Assertions.catchThrowable
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
@@ -35,6 +36,9 @@ class DialoguePolicyTest {
             "에헤헤, 헷갈렸다. 우체국 말고 꽃집 쪽으로 가면 돼.",
             "지금은 그 질문에 답할 수 없어. 그 내용은 아직 공개되지 않았거든.",
             "잊지 말고 챙겨 가!",
+            // A relative day alone, before the correction, is everyday talk, not a date fact.
+            "오늘 도서관은 동쪽이야. 아, 아니 서쪽!",
+            "내일 산책 가자! 공원은 북쪽이야, 아 아니 남쪽.",
         ],
     )
     fun `tone, mood and same-answer slips outside fact domains pass`(answer: String) {
@@ -68,6 +72,84 @@ class DialoguePolicyTest {
         assertThat(guard.check(answer).violations).contains(FlawViolation.FORGOTTEN_PROMISE)
     }
 
+    @ParameterizedTest
+    @ValueSource(
+        strings = [
+            // Full-width, circled and zero-width-split digits are numbers too.
+            "교대는 １９시야. 아, 아니 ２０시!",
+            "교대는 ⑦시야. 아, 아니 ⑧시!",
+            "교대는 19시야. 아, 아\u200B니 20시!",
+            // Korean numerals without a fact keyword.
+            "자리는 스무 개야. 아, 아니 서른 개!",
+            "남은 자리는 하나야. 아, 아니 둘!",
+            "모두 오억이야. 아, 아니 삼억!",
+            "총 다섯 번이야. 아, 아니 여섯 번.",
+            // Corrections the first version missed.
+            "실수했어, 세 시가 아니라 네 시야.",
+            "틀렸습니다. 열 시예요.",
+            "마감은 내일이 아니라 모레야.",
+            "모임은 내일이 아니라 모레야.",
+            "아니지, 7시야.",
+            "다시 말할게, 열한 시야.",
+            // A filler sentence between the fact and the correction.
+            "마감은 내일이야. 잠깐만. 아차, 착각했어.",
+            "교대는 19시야. 음. 그러니까. 아, 아니 20시!",
+            "아, 아니. 잠깐. 20시야.",
+        ],
+    )
+    fun `staged mistakes written to slip past the first guard are held`(answer: String) {
+        assertThat(guard.check(answer).violations).contains(FlawViolation.STAGED_FACT_ERROR)
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+        strings = [
+            "참가비는 ５,０００G야.",
+            "참가비는 ⑤G야.",
+            "참가비는 ٥٠٠٠G야.",
+            "참가비는 五千G야.",
+            "참가비는 1\u200B2G야.",
+            "참가비는 5천 원이야.",
+            "참가비는 오천 원이야.",
+            "참가비는 오천이야.",
+            "참가비는 만 원이야.",
+            "보상은 세 개야.",
+            "보상은 세개야.",
+            "교대는 열 시야.",
+            "교대는 열한 시야.",
+            "자리는 스물다섯 개 남았어.",
+            "남은 건 다섯이야.",
+            "남은 자리는 둘이야.",
+            "오 분 뒤에 열려.",
+        ],
+    )
+    fun `numbers in any script or in Korean words must be server facts`(answer: String) {
+        assertThat(guard.check(answer, setOf("1000")).violations).containsExactly(FlawViolation.UNVERIFIED_FACT)
+        assertThat(guard.check(answer, emptySet()).violations).containsExactly(FlawViolation.UNVERIFIED_FACT)
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+        strings = [
+            "Mock inference completed.",
+            "이 일은 내가 도와줄게.",
+            "이번 주에도 광장에서 만나!",
+            "한번 둘러봐!",
+            "하나도 어렵지 않아.",
+            "천천히 와도 돼.",
+            "이만 가 볼게!",
+            "세상에서 제일 맛있는 빵집이야.",
+            "네, 알겠어요. 열심히 안내할게.",
+            "세대 차이는 없어.",
+            "조회는 저쪽 창구에서 해.",
+            "인터넷은 안 돼.",
+            "사장님은 구분해서 버려 달래.",
+        ],
+    )
+    fun `everyday words that look like numerals are not numbers`(answer: String) {
+        assertThat(guard.check(answer, emptySet()).violations).isEmpty()
+    }
+
     @Test
     fun `numbers must be server-provided facts`() {
         assertThat(guard.check("교대는 19시야.", setOf("19")).passed).isTrue()
@@ -75,6 +157,41 @@ class DialoguePolicyTest {
         assertThat(guard.check("참가비는 1,200G야.", setOf("1000")).violations).containsExactly(FlawViolation.UNVERIFIED_FACT)
         assertThat(guard.check("3번 창구로 가.", emptySet()).violations).containsExactly(FlawViolation.UNVERIFIED_FACT)
         assertThat(guard.check("Mock inference completed.", emptySet()).passed).isTrue()
+    }
+
+    @Test
+    fun `facts are split into their numbers, so stating a date, a time or a price exactly passes`() {
+        val date = setOf("2026-12-24")
+        assertThat(guard.check("행사는 2026년 12월 24일이야.", date).passed).isTrue()
+        assertThat(guard.check("행사는 2026-12-24야.", date).passed).isTrue()
+        assertThat(guard.check("행사는 2026.12.24야.", date).passed).isTrue()
+        assertThat(guard.check("행사는 2026년 12월 25일이야.", date).violations).containsExactly(FlawViolation.UNVERIFIED_FACT)
+
+        val time = setOf("19:00")
+        assertThat(guard.check("교대는 19:00이야.", time).passed).isTrue()
+        assertThat(guard.check("교대는 19시야.", time).passed).isTrue()
+        assertThat(guard.check("교대는 저녁 7시야.", time).passed).isTrue()
+        assertThat(guard.check("교대는 저녁 일곱 시야.", time).passed).isTrue()
+        assertThat(guard.check("교대는 20시야.", time).violations).containsExactly(FlawViolation.UNVERIFIED_FACT)
+        assertThat(guard.check("교대는 19:30이야.", time).violations).containsExactly(FlawViolation.UNVERIFIED_FACT)
+        assertThat(guard.check("교대는 아침 7시야.", setOf("07:00")).passed).isTrue()
+        assertThat(guard.check("교대는 07시야.", setOf("7:00")).passed).isTrue()
+        // A morning time does not allow the evening hour.
+        assertThat(guard.check("교대는 19시야.", setOf("07:00")).violations).containsExactly(FlawViolation.UNVERIFIED_FACT)
+
+        val price = setOf("1,000G")
+        assertThat(guard.check("참가비는 1000G야.", price).passed).isTrue()
+        assertThat(guard.check("참가비는 1,000골드야.", price).passed).isTrue()
+        assertThat(guard.check("참가비는 천 골드야.", price).passed).isTrue()
+        assertThat(guard.check("참가비는 1,200G야.", price).violations).containsExactly(FlawViolation.UNVERIFIED_FACT)
+        assertThat(guard.check("참가비는 오백 원이야.", setOf("500원")).passed).isTrue()
+        assertThat(guard.check("참가비는 육백 원이야.", setOf("500원")).violations).containsExactly(FlawViolation.UNVERIFIED_FACT)
+        assertThat(guard.check("참가비는 1000G야.", setOf("1000.0")).passed).isTrue()
+        assertThat(guard.check("참가비는 오천 골드야.", setOf("５,０００G")).passed).isTrue()
+        assertThat(guard.check("참가비는 1.5만 원이야.", setOf("15,000원")).passed).isTrue()
+        // Lists are not read as thousands.
+        assertThat(guard.check("1,2,3번 창구로 가.", setOf("1", "2", "3")).passed).isTrue()
+        assertThat(guard.check("1,2,3번 창구로 가.", setOf("123")).violations).containsExactly(FlawViolation.UNVERIFIED_FACT)
     }
 
     @Test
@@ -129,6 +246,47 @@ class DialoguePolicyTest {
         assertThat(withFile.find("fake-day")?.displayName).isEqualTo("테스트 낮지기")
         assertThat(PersonaCatalog(AgentProperties(security), mapper).keys).isEmpty()
         Files.delete(file)
+    }
+
+    @Test
+    fun `a broken persona file fails startup with its path and line, never its contents`() {
+        val secret = "fake-private-tone-marker"
+        val broken =
+            listOf(
+                "{\"personas\":[\n{\"key\":\"fake\",\n\"displayName\":\"$secret\" \"moods\": [$secret]}\n]}",
+                "{\"personas\":[{\"key\":\"fake\",\"displayName\":\"가짜\",\"$secret\":1}]}",
+            )
+        broken.forEachIndexed { index, content ->
+            val file = Files.createTempFile("personas", ".json")
+            Files.writeString(file, content)
+            val security = AgentProperties.Security(issuer = "https://issuer.invalid")
+            val properties =
+                AgentProperties(
+                    security,
+                    infoDesk =
+                        com.github.teamjegl.ai.agent.infodesk
+                            .InfoDeskProperties(personasPath = file.toString()),
+                )
+            val thrown = catchThrowable { PersonaCatalog(properties, mapper) }
+            assertThat(thrown).isInstanceOf(PersonaFileInvalid::class.java).hasNoCause()
+            assertThat(thrown.message).doesNotContain(secret, "displayName", "moods")
+            assertThat(thrown.stackTraceToString()).doesNotContain(secret)
+            if (index == 0) assertThat(thrown.message).contains(file.toString(), "invalid JSON at line 3")
+            Files.delete(file)
+        }
+        val missing = Files.createTempDirectory("personas").resolve("absent.json")
+        val security = AgentProperties.Security(issuer = "https://issuer.invalid")
+        val properties =
+            AgentProperties(
+                security,
+                infoDesk =
+                    com.github.teamjegl.ai.agent.infodesk
+                        .InfoDeskProperties(personasPath = missing.toString()),
+            )
+        assertThatThrownBy { PersonaCatalog(properties, mapper) }
+            .isInstanceOf(PersonaFileInvalid::class.java)
+            .hasNoCause()
+            .hasMessage("persona file $missing: cannot be read")
     }
 
     @Test

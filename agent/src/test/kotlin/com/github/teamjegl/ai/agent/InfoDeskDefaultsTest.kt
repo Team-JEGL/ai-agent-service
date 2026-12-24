@@ -83,6 +83,71 @@ class InfoDeskDefaultsTest
         }
 
         @Test
+        fun `while off, data left from before can still be read and deleted but is never delivered`() {
+            val user = ids.next()
+            val reader = TestIssuer.user(user, "ai.info-desk:read", "ai-agent-service")
+            val writer = TestIssuer.user(user, "ai.info-desk.handoff:write", "ai-agent-service")
+            clock.now = kst("12:00")
+            // Rows stored while the feature was on.
+            db
+                .sql(
+                    """
+                    INSERT INTO ai_info_desk_handoff_consent (user_id, item_types, consented_at, updated_at)
+                    VALUES (:user, ARRAY['PREFERRED_NAME', 'OPEN_REQUEST'], :at, :at)
+                    """.trimIndent(),
+                ).param("user", user)
+                .param("at", java.sql.Timestamp.from(kst("11:00")))
+                .update()
+            listOf("PREFERRED_NAME" to "테스트 손님", "OPEN_REQUEST" to "가짜 요청").forEach { (type, content) ->
+                db
+                    .sql(
+                        """
+                        INSERT INTO ai_info_desk_handoff_memo (id, user_id, item_type, content, from_role, from_agent_id,
+                            to_role, created_at, expires_at)
+                        VALUES (:id, :user, :type, :content, 'DAY_KEEPER', :agent, 'NIGHT_KEEPER', :created, :expires)
+                        """.trimIndent(),
+                    ).param("id", ids.next())
+                    .param("user", user)
+                    .param("type", type)
+                    .param("content", content)
+                    .param("agent", ids.next())
+                    .param("created", java.sql.Timestamp.from(kst("11:00")))
+                    .param("expires", java.sql.Timestamp.from(kst("07:00", "2026-12-25")))
+                    .update()
+            }
+
+            val consent = http.json(http.send("GET", "/api/v1/ai/info-desk/handoff-consent", reader))
+            assertThat(consent["featureEnabled"].asBoolean()).isFalse()
+            assertThat(consent["consented"].asBoolean()).isTrue()
+            val listed = http.json(http.send("GET", "/api/v1/ai/info-desk/handoff-memos", reader))["items"]
+            assertThat((0 until listed.size()).map { listed[it]["itemType"].asString() })
+                .containsExactlyInAnyOrder("PREFERRED_NAME", "OPEN_REQUEST")
+            assertThat(memos.memosOf(user)).hasSize(2)
+            // Nothing reaches a keeper while off, at any time of the shift.
+            listOf(kst("12:00"), kst("20:00"), kst("06:30", "2026-12-25")).forEach { at ->
+                assertThat(memos.deliver(user, ids.next(), at)).isEmpty()
+            }
+
+            assertThat(http.send("DELETE", "/api/v1/ai/info-desk/handoff-memos", writer).statusCode()).isEqualTo(204)
+            assertThat(count("ai_info_desk_handoff_memo", user)).isZero()
+            assertThat(http.json(http.send("GET", "/api/v1/ai/info-desk/handoff-memos", reader))["items"].isEmpty).isTrue()
+            assertThat(count("ai_info_desk_handoff_consent", user)).isEqualTo(1)
+            assertThat(http.send("DELETE", "/api/v1/ai/info-desk/handoff-consent", writer).statusCode()).isEqualTo(204)
+            assertThat(count("ai_info_desk_handoff_consent", user)).isZero()
+            assertThat(http.json(http.send("GET", "/api/v1/ai/info-desk/handoff-consent", reader))["consented"].asBoolean()).isFalse()
+        }
+
+        private fun count(
+            table: String,
+            user: java.util.UUID,
+        ): Int =
+            db
+                .sql("SELECT count(*) FROM $table WHERE user_id = :u")
+                .param("u", user)
+                .query(Int::class.java)
+                .single()
+
+        @Test
         fun `without injected keepers the desk is unstaffed and the shift has no keeper user`() {
             clock.now = kst("20:00")
             val reader = TestIssuer.user(ids.next(), "ai.info-desk:read", "ai-agent-service")

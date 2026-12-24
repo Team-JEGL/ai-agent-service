@@ -76,8 +76,10 @@ class InfoDeskReplyService(
     private val ids = UuidV7Generator()
 
     /**
-     * [facts] are the server-decided values the answer may state. Every number in the answer must be one of them,
-     * so an answer can never invent or misstate a number, date, reward or price (Duet-D04).
+     * [facts] are the server-decided values the answer may state, as the caller has them (`2026-12-24`, `19:00`,
+     * `1,000G`). The guard splits each into its numbers and every number in the answer must be one of those, so an
+     * answer that states a fact exactly passes while one that invents or misstates a number, date, reward or price
+     * is held (Duet-D04).
      */
     fun reply(
         userId: UUID,

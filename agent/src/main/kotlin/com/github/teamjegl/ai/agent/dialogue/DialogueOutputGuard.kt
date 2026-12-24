@@ -29,66 +29,96 @@ data class GuardVerdict(
  * flaw. It is deliberately strict: a false alarm only costs a fallback answer, while a staged mistake about a
  * reward or a rule misleads a user (AMC §2: hold back when in doubt).
  *
- * Allowed flaws pass: verbal tics, moods, and a slip corrected in the same answer as long as the sentence has no
+ * Allowed flaws pass: verbal tics, moods, and a slip corrected in the same answer as long as the answer has no
  * number, date, rule, reward, verdict or price in it.
  */
 @Component
 class DialogueOutputGuard {
     /**
-     * [facts] are the server-decided values this answer may state (for example a price or a date the caller looked
-     * up). When given, every number in the answer must be one of them; when null, numbers are not cross-checked.
+     * [facts] are the server-decided values this answer may state (for example a price, a date or a time the
+     * caller looked up). When given, every number in the answer must be one of the numbers in them; when null,
+     * numbers are not cross-checked.
+     *
+     * Both sides are read by [FactNumbers]: the answer is NFKC-normalised first, so full-width, circled and other
+     * Unicode digits, Han numerals and Korean numerals (`오천 원`, `세 개`, `열 시`) are numbers too, and a fact
+     * such as `2026-12-24`, `19:00` or `1,000G` allows exactly the numbers it holds.
      */
     fun check(
         answer: String,
         facts: Set<String>? = null,
     ): GuardVerdict {
+        val text = FactNumbers.normalize(answer)
+        val numbers = FactNumbers.values(text)
         val violations = mutableSetOf<FlawViolation>()
-        val sentences = answer.split(SENTENCE_BREAK).filter { it.isNotBlank() }
-        // A correction is about the sentence it is in or the one just before it.
-        val stagedFact =
-            sentences.indices.any { index ->
-                CORRECTION.any { it.containsMatchIn(sentences[index]) } &&
-                    listOfNotNull(sentences.getOrNull(index - 1), sentences[index]).any { s -> FACT.any { it.containsMatchIn(s) } }
-            }
-        if (stagedFact) violations += FlawViolation.STAGED_FACT_ERROR
-        if (DEFERRAL.any { it.containsMatchIn(answer) }) violations += FlawViolation.DEFERRED_ANSWER
-        if (FORGETTING.any { it.containsMatchIn(answer) }) violations += FlawViolation.FORGOTTEN_PROMISE
+        if (stagedFact(text, numbers)) violations += FlawViolation.STAGED_FACT_ERROR
+        if (DEFERRAL.any { it.containsMatchIn(text) }) violations += FlawViolation.DEFERRED_ANSWER
+        if (FORGETTING.any { it.containsMatchIn(text) }) violations += FlawViolation.FORGOTTEN_PROMISE
         if (facts != null) {
-            val allowed = facts.map(::normalize).toSet()
-            if (NUMBER.findAll(answer).any { normalize(it.value) !in allowed }) violations += FlawViolation.UNVERIFIED_FACT
+            val allowed = facts.flatMap(FactNumbers::allowed).toSet()
+            if (numbers.any { it !in allowed }) violations += FlawViolation.UNVERIFIED_FACT
         }
         return GuardVerdict(violations)
     }
 
-    private fun normalize(number: String) = number.replace(",", "").trimEnd('.')
+    /**
+     * A correction anywhere in the answer, in an answer that states a fact anywhere. Answers are short, and a
+     * filler sentence between the fact and the correction ("마감은 내일이야. 잠깐만. 아차, 착각했어.") must not
+     * hide it.
+     *
+     * Relative days (`오늘`, `내일`…) are everyday words, so one of them alone, before the correction, does not make
+     * the answer a fact answer ("오늘 도서관은 동쪽이야. 아, 아니 서쪽!" is an allowed slip). Two of them, or one
+     * at or after the correction, do ("모임은 내일이 아니라 모레야.").
+     */
+    private fun stagedFact(
+        text: String,
+        numbers: List<String>,
+    ): Boolean {
+        val correction = CORRECTION.mapNotNull { it.find(text)?.range?.first }.minOrNull() ?: return false
+        if (numbers.isNotEmpty() || FACT.any { it.containsMatchIn(text) }) return true
+        val days = RELATIVE_DAY.findAll(text).map { it.range.first }.toList()
+        return days.size >= 2 || days.any { it >= correction }
+    }
 
     private companion object {
-        val SENTENCE_BREAK = Regex("(?<=[.!?。…~])\\s+|\\n+")
-        val NUMBER = Regex("\\d[\\d,]*(\\.\\d+)?")
-
         /** Markers of correcting oneself mid-answer. */
         val CORRECTION =
             listOf(
-                Regex("(^|\\s)아[,.]*\\s*아니"),
-                Regex("아니\\s*아니"),
-                Regex("잘못\\s*말했"),
+                Regex("(?<![가-힣])아니(?![가-힣])"),
+                Regex("아니(라|고|지|다|었|구나|네)"),
+                Regex("잘못\\s*(말|얘기|알려|안내|봤|읽|들|전했|적)"),
                 Regex("정정"),
-                Regex("헷갈렸"),
-                Regex("착각했"),
-                Regex("아차"),
-                Regex("틀렸(어|다|네|구나)"),
+                Regex("헷갈"),
+                Regex("착각"),
+                Regex("혼동"),
+                Regex("아차|앗차"),
+                Regex("(?<![가-힣])아\\s?참(?![가-힣])"),
+                Regex("틀렸|틀린\\s*(말|거|것|정보)"),
+                Regex("실수(했|였|를\\s*했|해\\s*버렸)|(내|제)\\s*실수"),
+                Regex("다시\\s*말(하|할|해|씀)|고쳐\\s*(말|줄|드릴)|바로잡|수정(할게|할께|할게요|합니다|해\\s*줄게)"),
             )
 
-        /** Numbers, dates and the server-decided domains (rules, rewards, verdicts, prices). */
+        /**
+         * Dates and the server-decided domains (rules, rewards, verdicts, prices), besides the numbers [FactNumbers]
+         * reads. The numeral patterns here are looser on purpose: only an answer that also corrects itself is held.
+         * `이`, `일` and `사` are left out, being everyday words (`이번`, `일정`, `사장`).
+         */
         val FACT =
             listOf(
-                Regex("\\d"),
-                Regex("[일이삼사오육칠팔구십백천만]\\s*(원|개|번|명|시|분|일|월|등|위)"),
-                Regex("(한|두|세|네|다섯|여섯|일곱|여덟|아홉|열)\\s*(개|번|명|시|장|등|주|달)"),
-                Regex("[월화수목금토일]요일|오늘|내일|모레|어제|그제|지난\\s*주|다음\\s*주|날짜|기한|마감"),
-                Regex("규칙|규정|약관|보상|상금|포상|배지|칭호|판결|판정|심판|배심|가격|값|비용|요금|수수료|참가비"),
-                Regex("(^|[^A-Za-z])G([^A-Za-z]|$)"),
+                Regex("[삼오육칠팔구십백천만억조]\\s*(원|개|번|명|시|분|초|일|월|년|등|위|회|점|장|살|세|주|달|골드)"),
+                Regex(
+                    "(하나|한|둘|두|셋|세|넷|네|다섯|여섯|일곱|여덟|아홉|열|스물|스무|서른|마흔|쉰|예순|일흔|여든|아흔)\\s*" +
+                        "(개|번|명|시|분|장|등|주|달|살|권|마리|회|점|배|가지|곳|사람)",
+                ),
+                Regex("[월화수목금토일]요일|날짜|기한|마감"),
+                Regex(
+                    "규칙|규정|약관|보상|상금|포상|경품|배지|칭호|판결|판정|심판|배심|투표|당첨|순위|등수|점수|" +
+                        "가격|값|비용|요금|수수료|참가비|환불|할인",
+                ),
+                Regex("(^|[^A-Za-z])G([^A-Za-z]|$)|골드"),
             )
+
+        /** Relative days: a fact only in the cases [stagedFact] describes. */
+        val RELATIVE_DAY = Regex("오늘|내일|모레|글피|어제|그제|그저께|(지난|다음|이번)\\s*주")
 
         /** Putting the answer off ("I'll tell you later", "let me check and get back to you"). */
         val DEFERRAL =

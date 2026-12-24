@@ -228,8 +228,51 @@ class InfoDeskApiTest
             assertThat((desk.reply(user, "질문", mapOf("fee" to "5")) as InfoDeskReply.Held).violations)
                 .containsExactlyInAnyOrder(FlawViolation.STAGED_FACT_ERROR, FlawViolation.UNVERIFIED_FACT)
 
+            // Facts as the caller has them: an exact answer passes, a wrong number is held.
+            val facts = mapOf("handover" to "07:00", "date" to "2026-12-25", "fee" to "1,000G")
+            model.output = "교대는 2026년 12월 25일 아침 7시, 참가비는 1,000G야."
+            assertThat(desk.reply(user, "질문", facts)).isInstanceOf(InfoDeskReply.Answered::class.java)
+            model.output = "교대는 07:00이고 참가비는 천 골드야."
+            assertThat(desk.reply(user, "질문", facts)).isInstanceOf(InfoDeskReply.Answered::class.java)
+            model.output = "교대는 아침 8시, 참가비는 1,000G야."
+            assertThat((desk.reply(user, "질문", facts) as InfoDeskReply.Held).violations).containsExactly(FlawViolation.UNVERIFIED_FACT)
+            model.output = "참가비는 오천 원이야."
+            assertThat((desk.reply(user, "질문", facts) as InfoDeskReply.Held).violations).containsExactly(FlawViolation.UNVERIFIED_FACT)
+
             assertThatThrownBy { desk.reply(user, " ") }.isInstanceOf(ProblemException::class.java)
             assertThatThrownBy { desk.reply(user, "가".repeat(1001)) }.isInstanceOf(ProblemException::class.java)
+        }
+
+        @Test
+        fun `one user cannot see, delete or receive another user's consent and memos`() {
+            val other = ids.next()
+            val otherReader = TestIssuer.user(other, "ai.info-desk:read", "ai-agent-service")
+            val otherWriter = TestIssuer.user(other, "ai.info-desk.handoff:write", "ai-agent-service")
+            memos.agree(user, setOf(HandoffItemType.PREFERRED_NAME))
+            memos.handOver(user, dayAgent, listOf(HandoffItem(HandoffItemType.PREFERRED_NAME, "테스트 손님")))
+
+            val otherConsent = http.json(http.send("GET", "/api/v1/ai/info-desk/handoff-consent", otherReader))
+            assertThat(otherConsent["consented"].asBoolean()).isFalse()
+            assertThat(http.json(http.send("GET", "/api/v1/ai/info-desk/handoff-memos", otherReader))["items"].isEmpty).isTrue()
+            assertThat(memos.deliver(other, nightAgent, kst("20:00"))).isEmpty()
+            assertThatThrownBy { memos.handOver(other, dayAgent, listOf(HandoffItem(HandoffItemType.PREFERRED_NAME, "가짜"))) }
+                .isInstanceOfSatisfying(ProblemException::class.java) { assertThat(it.code).isEqualTo("AI_HANDOFF_NOT_CONSENTED") }
+
+            // The other user's deletions and withdrawal touch only their own rows.
+            assertThat(http.send("DELETE", "/api/v1/ai/info-desk/handoff-memos", otherWriter).statusCode()).isEqualTo(204)
+            assertThat(http.send("DELETE", "/api/v1/ai/info-desk/handoff-consent", otherWriter).statusCode()).isEqualTo(204)
+            assertThat(rows(user)).isEqualTo(1)
+            assertThat(memos.consent(user)?.itemTypes).containsExactly(HandoffItemType.PREFERRED_NAME)
+            assertThat(memos.deliver(user, nightAgent, kst("20:00")).map { it.content }).containsExactly("테스트 손님")
+            val own = http.json(http.send("GET", "/api/v1/ai/info-desk/handoff-memos", reader))["items"]
+            assertThat(own.size()).isEqualTo(1)
+
+            // A replying keeper only ever sees the asking user's memos.
+            clock.now = kst("20:00")
+            desk.reply(other, "안녕하세요")
+            assertThat(model.calls.last().input).doesNotContain("테스트 손님")
+            desk.reply(user, "안녕하세요")
+            assertThat(model.calls.last().input).contains("테스트 손님")
         }
 
         @Test

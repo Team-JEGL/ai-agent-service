@@ -2,8 +2,10 @@ package com.github.teamjegl.ai.agent.dialogue
 
 import com.github.teamjegl.ai.agent.AgentProperties
 import org.springframework.stereotype.Component
+import tools.jackson.core.JacksonException
 import tools.jackson.databind.JsonNode
 import tools.jackson.databind.json.JsonMapper
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 
@@ -26,7 +28,9 @@ class PersonaFileInvalid(
  * path configured the catalog is empty and no keeper can answer.
  *
  * Loading fails closed: an unknown field, a malformed value or a flaw outside [AllowedFlaw] — in particular any
- * [ForbiddenFlaw] — stops startup. Error messages name the persona key and the rule, never the file's contents.
+ * [ForbiddenFlaw] — stops startup. Error messages name the persona key and the rule, never the file's contents:
+ * a file that cannot be read or is no valid JSON fails with its path and the line only, and without the parser's
+ * exception as the cause, since that message quotes the text around the error.
  */
 @Component
 class PersonaCatalog(
@@ -36,7 +40,7 @@ class PersonaCatalog(
     private val personas: Map<String, Persona> =
         properties.infoDesk.personasPath
             .takeIf { it.isNotBlank() }
-            ?.let { parse(mapper.readTree(Files.readAllBytes(Path.of(it)))) }
+            ?.let { parse(read(mapper, Path.of(it))) }
             .orEmpty()
 
     fun find(key: String): Persona? = personas[key]
@@ -49,6 +53,24 @@ class PersonaCatalog(
         private const val MAX_PHRASES = 10
         private const val MAX_PHRASE = 40
         private val FIELDS = setOf("key", "displayName", "verbalTics", "moods", "flaws")
+
+        private fun read(
+            mapper: JsonMapper,
+            path: Path,
+        ): JsonNode {
+            val bytes =
+                try {
+                    Files.readAllBytes(path)
+                } catch (_: IOException) {
+                    throw PersonaFileInvalid("persona file $path: cannot be read")
+                }
+            return try {
+                mapper.readTree(bytes)
+            } catch (e: JacksonException) {
+                val line = e.location?.lineNr?.takeIf { it > 0 }
+                throw PersonaFileInvalid("persona file $path: invalid JSON" + (line?.let { " at line $it" } ?: ""))
+            }
+        }
 
         fun parse(root: JsonNode): Map<String, Persona> {
             val list = root.get("personas")?.takeIf { root.isObject && root.propertyNames().all { it == "personas" } }
@@ -71,9 +93,8 @@ class PersonaCatalog(
                     ?.takeIf(KEY::matches)
             val label = key ?: "#$index"
             if (!node.isObject || key == null) throw PersonaFileInvalid("persona $label: invalid key")
-            node.propertyNames().firstOrNull { it !in FIELDS }?.let {
-                throw PersonaFileInvalid("persona $label: unknown field $it")
-            }
+            // The unknown name itself is file content and stays out of the message.
+            if (node.propertyNames().any { it !in FIELDS }) throw PersonaFileInvalid("persona $label: unknown field")
             val name =
                 text(node.get("displayName"), MAX_NAME) ?: throw PersonaFileInvalid("persona $label: invalid displayName")
             return Persona(
