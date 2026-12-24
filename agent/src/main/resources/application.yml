@@ -48,6 +48,9 @@ ai:
       kill-switch-release-scope: ai.kill-switch:release
       permit-scope: ai.task:read
       permit-callers: svc-ai-gateway
+      # Info desk user scopes (Duet-D75). Registration in auth-service follows with DL-A01.
+      info-desk-read-scope: ai.info-desk:read
+      info-desk-handoff-write-scope: ai.info-desk.handoff:write
     # Outbound SAS client (private_key_jwt + client_credentials). Without a JWK every outbound call fails closed.
     service-client:
       client-id: svc-ai-agent
@@ -86,3 +89,29 @@ ai:
       max-retries: 2
       timeout: 15s
       max-response-bytes: 262144
+    # Info desk (Duet-D75) and conversation flaw policy (Duet-D04). Every number is a lab hypothesis: tune here.
+    info-desk:
+      # The one village clock: KST, four phases. Instants are stored and compared in UTC.
+      zone: Asia/Seoul
+      phase-starts:
+        DAWN: "06:00"
+        DAY: "07:00"
+        DUSK: "18:00"
+        NIGHT: "19:00"
+      # The outgoing keeper covers the twilight phase; shifts change at the start of day and of night.
+      phase-keepers:
+        DAWN: NIGHT_KEEPER
+        DAY: DAY_KEEPER
+        DUSK: DAY_KEEPER
+        NIGHT: NIGHT_KEEPER
+      # Keeper agents (keepers.DAY_KEEPER.agent-id / persona-key, same for NIGHT_KEEPER) and the persona file are
+      # private operating data, injected per environment. Without them the desk answers 503 AI_INFO_DESK_UNSTAFFED.
+      personas-path: ${AI_AGENT_PERSONAS_PATH:}
+      # Mock only (D-V41-21).
+      model-id: mock:fixture-v1
+      max-message-length: 1000
+      handoff-memo:
+        # Off until the retention period (Q-14) is decided. Reads and deletions keep working while off.
+        enabled: false
+        max-content-length: 200
+        purge-batch-size: 500

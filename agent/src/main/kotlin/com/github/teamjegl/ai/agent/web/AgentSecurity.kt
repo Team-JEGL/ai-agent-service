@@ -51,6 +51,19 @@ class AgentSecurity(
                 it
                     .requestMatchers("/api/v1/internal/ai/tasks/*/inference-permit")
                     .access(permitCaller(PlatformTokens.service(properties.security.permitScope)))
+                // Info desk for signed-in users (Duet-D75): reads and handoff consent/memo changes have separate scopes.
+                it
+                    .requestMatchers(HttpMethod.GET, "/api/v1/ai/info-desk/**")
+                    .access(PlatformTokens.user(properties.security.infoDeskReadScope))
+                it
+                    .requestMatchers(HttpMethod.PUT, "/api/v1/ai/info-desk/handoff-consent")
+                    .access(PlatformTokens.user(properties.security.infoDeskHandoffWriteScope))
+                it
+                    .requestMatchers(
+                        HttpMethod.DELETE,
+                        "/api/v1/ai/info-desk/handoff-consent",
+                        "/api/v1/ai/info-desk/handoff-memos",
+                    ).access(PlatformTokens.user(properties.security.infoDeskHandoffWriteScope))
                 it.anyRequest().denyAll()
             }.build()
 

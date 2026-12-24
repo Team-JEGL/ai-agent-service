@@ -1,5 +1,6 @@
 package com.github.teamjegl.ai.agent
 
+import com.github.teamjegl.ai.agent.infodesk.InfoDeskProperties
 import com.github.teamjegl.ai.shared.ServiceClientProperties
 import org.springframework.boot.context.properties.ConfigurationProperties
 import java.time.Duration
@@ -12,6 +13,7 @@ data class AgentProperties(
     val audit: Audit = Audit(),
     val serviceClient: ServiceClientProperties = DEFAULT_SERVICE_CLIENT,
     val provisioning: Provisioning = Provisioning(),
+    val infoDesk: InfoDeskProperties = InfoDeskProperties(),
 ) {
     /** SAS verification values. Audience, scopes and callers follow the auth-service registration (D-V41-42·43). */
     data class Security(
@@ -23,6 +25,8 @@ data class AgentProperties(
         val killSwitchReleaseScope: String = "ai.kill-switch:release",
         val permitScope: String = "ai.task:read",
         val permitCallers: Set<String> = setOf("svc-ai-gateway"),
+        val infoDeskReadScope: String = "ai.info-desk:read",
+        val infoDeskHandoffWriteScope: String = "ai.info-desk.handoff:write",
     )
 
     data class Task(

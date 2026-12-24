@@ -142,3 +142,39 @@ Java 25, PostgreSQL 18이 필요합니다. 먼저 인접한 `platform-common` �
 ## 검증
 
 Docker를 사용할 수 있는 환경에서 `./gradlew --no-daemon --max-workers=2 build`를 실행하면 3개 분리 DB 계정(마이그레이션 소유자·최소 권한 앱 로그인·감사 정리 로그인)으로 PostgreSQL 통합 테스트, 기동 시 소유자 권한 차단 테스트, ktlint, detekt, Kover 80% 검사를 실행합니다. 테스트는 JVM당 PostgreSQL 컨테이너 하나를 공유하며, `AI_TEST_JDBC_URL`과 `AI_TEST_JDBC_USER`를 지정하면 기존 DB를 사용합니다. 토큰은 테스트 프로세스 안의 임시 키로 서명합니다. SAS 연동은 테스트 토큰 엔드포인트(`TestTokenEndpoint`: client assertion 검증 후 테스트 발급자 키로 서명)와 JWKS로 토큰을 검증하는 auth·user·Gateway 대역으로 검증합니다(토큰 만료·갱신, 발급 실패, 동시 요청, 프로비저닝 재시도·재개). CI에서는 Secret scan도 별도로 실행합니다.
+
+## 안내소와 대화 흠 정책 (DL-AI01)
+
+Duet-D04·D75와 AMC §2를 따릅니다. 아래 수치는 모두 랩 가설값이라 `ai.agent.info-desk.*` 설정으로 바꿀 수 있고, 코드에는 기본값만 있습니다.
+
+### 마을 시계와 교대 (Duet-D75)
+
+- 마을 시계는 하나입니다. 기본 시간대는 `Asia/Seoul`이고 구간은 넷입니다: 06~07 새벽, 07~18 낮, 18~19 노을, 19~06 밤(`phase-starts`). 경계 계산에만 시간대를 쓰고 저장·비교·응답 시각은 UTC입니다. 각 구간은 시작 포함·종료 제외입니다.
+- 낮 근무자(`DAY_KEEPER`)와 밤 근무자(`NIGHT_KEEPER`)가 교대합니다. 구간별 담당은 `phase-keepers`이고, 기본값은 새벽을 밤 근무자가, 노을을 낮 근무자가 이어서 맡는 것입니다. 그래서 교대는 07시와 19시에 일어납니다. 두 역할이 모두 근무를 맡아야 하며, 구간 순서나 경계가 맞지 않으면 기동에 실패합니다.
+- 근무 에이전트와 캐릭터(`keepers.<역할>.agent-id`, `persona-key`)와 캐릭터 파일(`personas-path`, `AI_AGENT_PERSONAS_PATH`)은 비공개 운영 설정이라 저장소에 없습니다. 환경마다 주입하며, 주입되지 않으면 안내소는 503 `AI_INFO_DESK_UNSTAFFED`입니다. 테스트는 가짜 캐릭터만 씁니다.
+- `GET /api/v1/ai/info-desk/shift`(사용자 토큰, `ai.info-desk:read`): 현재 구간, 근무 역할, 근무 AI 사용자 ID, 구간과 근무의 시작·끝(UTC).
+
+### 대화 속 흠 정책 (Duet-D04)
+
+- 허용: 말버릇, 기분, 같은 답변 안에서 바로 고치는 착각. 캐릭터 파일의 `flaws`에는 `VERBAL_TIC`, `MOOD`, `SELF_CORRECTED_SLIP`만 쓸 수 있습니다. 금지된 흠(`STAGED_FACT_ERROR`, `DEFERRED_ANSWER`, `FORGOTTEN_PROMISE`)이나 모르는 값이 있으면 기동에 실패하며, 오류 메시지에는 캐릭터 키와 규칙만 남깁니다.
+- 프롬프트(`PromptAssembler`): 서버가 역할·캐릭터·흠 정책을 조립합니다. 서버가 정한 사실(`[FACTS]`)과 사용자에게서 온 내용(메시지, 인수인계 메모)은 JSON으로 인코딩한 데이터 구역에 넣어 지시로 읽히지 않게 합니다.
+- 출력 가드(`DialogueOutputGuard`): 모델 답변을 보여 주기 전에 검사하고, 다음 중 하나라도 있으면 답변을 보류합니다(`InfoDeskReply.Held`, 사유 코드만 반환).
+  - `STAGED_FACT_ERROR`: 숫자·날짜·규칙·보상·판결·가격이 나온 문장이나 그 바로 뒤 문장에서 스스로 고치는 표현. 같은 답변 안에서 고쳐도 금지입니다.
+  - `DEFERRED_ANSWER`: "나중에 알려 줄게", "확인해 보고 다시 알려줄게" 같은 답 미루기.
+  - `FORGOTTEN_PROMISE`: "깜빡했어", "까먹었어" 같은 약속 깜빡하기 연출.
+  - `UNVERIFIED_FACT`: 서버가 넘긴 사실 값에 없는 숫자.
+- 가드는 일부러 엄격합니다. 잘못 막으면 대체 답변 하나가 나가지만, 보상이나 규칙을 틀리게 연출하면 유저를 속이게 되기 때문입니다(AMC §2: 판정이 어려우면 보류).
+- 모델은 Mock(`mock:fixture-v1`)만 씁니다(D-V41-21). 유료 모델은 호출하지 않습니다.
+
+### 교대 인수인계 메모
+
+- 유저가 동의한 항목만 담습니다. 항목은 `PREFERRED_NAME`(부르는 이름), `OPEN_REQUEST`(이어서 도와줄 요청), `GUIDE_PROGRESS`(안내 진행 상황) 세 가지뿐입니다. 쓰기는 AMC §2의 전용 경로(`HandoffMemoService.handOver`)로만 하며, 항목 유형·출처(지금 근무 중인 에이전트)·대상(다음 근무)·동의·유효기간을 서버가 확인합니다.
+- 유효기간: 메모는 넘겨받는 근무가 끝날 때 만료되고, 만료된 행은 정리 작업이 물리 삭제합니다. 전달은 넘겨받는 근무 시간에 그 근무자에게만 합니다.
+- 삭제 경로:
+  - 동의 철회(`DELETE /api/v1/ai/info-desk/handoff-consent`): 동의와 메모를 즉시 모두 삭제
+  - 동의 범위 축소(`PUT .../handoff-consent`): 빠진 항목의 메모를 즉시 삭제
+  - 메모 삭제(`DELETE /api/v1/ai/info-desk/handoff-memos`): 내 메모를 즉시 모두 삭제
+  - 만료: 정리 작업이 삭제
+- **기본값은 OFF입니다**(`handoff-memo.enabled=false`). AI가 유저에 대해 기억하는 내용의 보존 기간(Q-14)이 아직 정해지지 않았기 때문입니다. OFF인 동안에는 새 동의와 메모를 저장하지 않고 전달하지도 않습니다(409 `AI_HANDOFF_MEMO_DISABLED`). 조회와 삭제는 계속 동작하므로 유저는 언제든 남은 데이터를 보고 지울 수 있습니다. 켜더라도 메모는 넘겨받는 근무가 끝날 때까지만 남습니다. 메모를 전달할 수 있는 가장 짧은 기간입니다.
+- 사용자 경로는 BFF가 전달한 사용자 토큰으로 호출자 자신(`sub`)의 데이터만 다룹니다. 조회는 `ai.info-desk:read`, 동의 변경과 삭제는 `ai.info-desk.handoff:write`입니다. 두 scope의 auth-service 등록은 DL-A01에서 합니다.
+- AI 인상(Duet-D05)은 이 범위에 없습니다(DL-AI02, Q-14 확정 전까지 OFF).
