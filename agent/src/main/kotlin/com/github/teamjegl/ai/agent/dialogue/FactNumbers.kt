@@ -7,17 +7,26 @@ import java.text.Normalizer
  * Reads the numbers a text states, however they are written, so the output guard can compare an answer with the
  * server-decided facts (Duet-D04).
  *
- * - [normalize] folds the ways of writing a digit into one: NFKC (full-width `５`, circled `⑤`, superscripts),
- *   any other Unicode digit, Han numerals (`五千`), and drops invisible format characters (zero-width space).
- * - [values] finds ASCII numbers (thousands separators, decimals, dotted dates, Korean unit suffixes such as
- *   `5천`) and Korean numerals: Sino-Korean (`오천 원`, `이십 분`) and native (`세 개`, `열 시`, `스물다섯`).
- *   Each value is a canonical decimal string (`07` → `7`, `1,000.0` → `1000`).
+ * - [normalize] folds the ways of writing a digit into one: NFKC (full-width `５`, circled `⑤`, circled ideographs
+ *   `㊄`, superscripts), any other Unicode digit, Han digits (`五` → `5`, `千` → `천`, `円` → `원`), and drops
+ *   invisible format characters (zero-width space).
+ * - [values] finds ASCII numbers (thousands separators, decimals, dotted dates) and Korean numerals: Sino-Korean
+ *   (`오천 원`, `오월 칠일`, `삼퍼센트`) and native (`세 개`, `열 시`, `스물다섯`). A run that mixes digits, numeral
+ *   syllables and units (`만5천`, `천500`, `십5`, `1만 5천`, `일만 오천`) is one value. Each value is a canonical
+ *   decimal string (`07` → `7`, `1,000.0` → `1000`).
  *
- * Korean numeral syllables are also everyday words (`이 일`, `한번`, `세상`), so a numeral counts when its form
- * leaves no doubt: a counter word follows (`개`, `시`, `원`…), or it is a compound or long form standing alone
- * (`오천이야`, `다섯이야`). Bare single syllables that double as common words are left alone.
+ * It fails closed: a run that is clearly a number but cannot be read as one value (`5오천`) yields [UNREADABLE],
+ * which no fact ever allows, so the answer is held rather than let through.
+ *
+ * Korean numeral syllables are also everyday words (`이 일`, `한번`, `세상`, `사원`, `할 일만`), so a pure-Hangul
+ * numeral counts when its form leaves no doubt: a counter word follows (`개`, `시`, `원`…), or it is a compound or
+ * long form standing alone (`오천이야`, `다섯이야`). The everyday words that look like numerals are listed in the
+ * stop lists below and pinned by tests.
  */
 internal object FactNumbers {
+    /** The value of a number that cannot be read; never among the allowed values. */
+    const val UNREADABLE = "?"
+
     fun normalize(text: String): String {
         val folded = StringBuilder(text.length)
         Normalizer.normalize(text, Normalizer.Form.NFKC).codePoints().forEach { cp ->
@@ -34,7 +43,7 @@ internal object FactNumbers {
     }
 
     /** Canonical values of every number stated in [text], which must already be [normalize]d. */
-    fun values(text: String): List<String> = (ascii(text) + sinoKorean(text) + nativeKorean(text)).map(::canonical)
+    fun values(text: String): List<String> = ascii(text) + runs(text) + sinoDigits(text) + nativeKorean(text)
 
     /**
      * What a server fact allows an answer to say: its numbers, plus the 12-hour form of a 24-hour time (a `19:00`
@@ -51,43 +60,60 @@ internal object FactNumbers {
                     else -> null
                 }
             }
-        return (values(text) + twelveHour).toSet()
+        return (values(text) + twelveHour).toSet() - UNREADABLE
     }
 
-    private fun ascii(text: String): List<BigDecimal> =
+    /** Plain ASCII numbers with no numeral unit next to them, and dotted dates. */
+    private fun ascii(text: String): List<String> =
         ASCII
             .findAll(text)
             .flatMap { match ->
                 val dotted = match.groups[1]?.value
                 if (dotted != null) {
-                    dotted.split('.').map(::BigDecimal).asSequence()
+                    dotted.split('.').map { canonical(BigDecimal(it)) }.asSequence()
                 } else {
-                    val number = BigDecimal(match.groupValues[2].replace(",", ""))
-                    sequenceOf(sino(match.groupValues[3], number) ?: number)
+                    sequenceOf(canonical(BigDecimal(match.groupValues[2].replace(",", ""))))
                 }
             }.toList()
 
-    private fun sinoKorean(text: String): List<BigDecimal> {
-        val compound =
-            SINO_COMPOUND.findAll(text).mapNotNull { match ->
-                val token = match.groupValues[1]
-                val counted = match.groups[2] != null
+    /** Runs with a numeral unit (`십백천만억조`), mixed with ASCII digits and numeral syllables or not. */
+    private fun runs(text: String): List<String> =
+        RUN
+            .findAll(text)
+            .mapNotNull { match ->
+                val run = match.groupValues[1]
+                val counted = match.groups[COUNTER_SPACE_GROUP] != null
+                val alone = match.groups[ALONE_GROUP] != null
+                val start = match.range.first
+                val afterWord = start > 0 && text[start - 1] in HANGUL
                 val accepted =
                     when {
-                        token == "조" || SINO_STOP.any { text.startsWith(it, match.range.first) } -> false
+                        run.any(Char::isDigit) -> true
+
+                        run == "조" || SINO_STOP.any { text.startsWith(it, start) } -> false
+
+                        // Inside a word only a compound with a counter attached is a number (`는오천원`).
+                        afterWord -> counted && run.length > 1 && match.groupValues[COUNTER_SPACE_GROUP].isEmpty()
 
                         counted -> true
 
-                        // Alone, only a compound counts (`오천이야`, but not `만` or `이만 갈게`).
-                        else -> token.length > 1 && token !in SINO_BARE_STOP
+                        // Alone, only a compound counts (`오천이야`, but not `만` or `할 일만`).
+                        else -> alone && run.length > 1 && run !in SINO_BARE_STOP
                     }
-                if (accepted) sino(token) else null
-            }
-        val single = SINO_SINGLE.findAll(text).mapNotNull { sino(it.groupValues[1]) }
-        return (compound + single).toList()
+                if (accepted) sino(run)?.let(::canonical) ?: UNREADABLE else null
+            }.toList()
+
+    /** A single Sino-Korean digit before a counter (`오분`, `삼등`, `오 시`, `일 원`). */
+    private fun sinoDigits(text: String): List<String> {
+        val attached =
+            SINO_ATTACHED
+                .findAll(text)
+                .filter { match -> SINO_STOP.none { text.startsWith(it, match.range.first) } }
+        val spaced = SINO_SPACED.findAll(text) + SINO_SPACED_MONEY.findAll(text)
+        return (attached + spaced).map { canonical(BigDecimal(SINO_DIGITS.getValue(it.groupValues[1][0]))) }.toList()
     }
 
-    private fun nativeKorean(text: String): List<BigDecimal> =
+    private fun nativeKorean(text: String): List<String> =
         NATIVE
             .findAll(text)
             .mapNotNull { match ->
@@ -107,37 +133,39 @@ internal object FactNumbers {
 
                         else -> unit !in SHORT_UNITS && !stopped
                     }
-                if (accepted) BigDecimal(NATIVE_TENS[tens].orZero() + NATIVE_UNITS[unit].orZero()) else null
+                if (accepted) (NATIVE_TENS[tens].orZero() + NATIVE_UNITS[unit].orZero()).toString() else null
             }.toList()
 
-    /** Sino-Korean numeral, optionally after an ASCII [prefix] (`5천`). Null when the syllables are no number. */
-    private fun sino(
-        chars: String,
-        prefix: BigDecimal? = null,
-    ): BigDecimal? {
+    /**
+     * One numeral run: ASCII numbers, Sino-Korean digits and units in any mix (`5천`, `만5천`, `천500`, `1만 5천`).
+     * Null when it is no single value, such as two coefficients in a row (`5오`).
+     */
+    private fun sino(run: String): BigDecimal? {
         var total = BigDecimal.ZERO
         var section = BigDecimal.ZERO
-        var current = prefix
-        for (c in chars) {
-            val digit = SINO_DIGITS[c]
-            val small = SMALL_UNITS[c]
-            val big = BIG_UNITS[c]
+        var current: BigDecimal? = null
+        for (part in RUN_PART.findAll(run).map { it.value }) {
+            val small = SMALL_UNITS[part[0]]
+            val big = BIG_UNITS[part[0]]
             when {
-                digit != null -> {
-                    if (current != null) return null
-                    current = BigDecimal(digit)
-                }
-
                 small != null -> {
                     section += (current ?: BigDecimal.ONE) * BigDecimal(small)
                     current = null
                 }
 
                 big != null -> {
-                    val part = section + (current ?: BigDecimal.ZERO)
-                    total += (if (part.signum() == 0) BigDecimal.ONE else part) * BigDecimal.TEN.pow(big)
+                    val group = section + (current ?: BigDecimal.ZERO)
+                    total += (if (group.signum() == 0) BigDecimal.ONE else group) * BigDecimal.TEN.pow(big)
                     section = BigDecimal.ZERO
                     current = null
+                }
+
+                current != null -> {
+                    return null
+                }
+
+                else -> {
+                    current = SINO_DIGITS[part[0]]?.let(::BigDecimal) ?: BigDecimal(part.replace(",", ""))
                 }
             }
         }
@@ -150,6 +178,9 @@ internal object FactNumbers {
 
     private const val HALF_DAY = 12
     private const val HOURS_PER_DAY = 24
+    private const val COUNTER_SPACE_GROUP = 2
+    private const val ALONE_GROUP = 4
+    private val HANGUL = '가'..'힣'
 
     private val NUMBER_TYPES =
         setOf(
@@ -158,19 +189,20 @@ internal object FactNumbers {
             Character.OTHER_NUMBER.toInt(),
         )
 
+    /** Han digits become ASCII digits (they are never everyday Korean words); Han units become Hangul units. */
     private val HAN: Map<Int, String> =
         mapOf(
-            '零' to "영",
-            '〇' to "영",
-            '一' to "일",
-            '二' to "이",
-            '三' to "삼",
-            '四' to "사",
-            '五' to "오",
-            '六' to "육",
-            '七' to "칠",
-            '八' to "팔",
-            '九' to "구",
+            '零' to "0",
+            '〇' to "0",
+            '一' to "1",
+            '二' to "2",
+            '三' to "3",
+            '四' to "4",
+            '五' to "5",
+            '六' to "6",
+            '七' to "7",
+            '八' to "8",
+            '九' to "9",
             '十' to "십",
             '百' to "백",
             '千' to "천",
@@ -205,19 +237,68 @@ internal object FactNumbers {
     private val BARE_TENS_STOP = setOf("열", "쉰")
 
     /** Words that start like a native numeral (and counter) but are not numbers. */
-    private val NATIVE_STOP =
+    val NATIVE_STOP =
         listOf("하나도", "한번", "한시적", "한시도", "한시바", "한시름", "한층", "한때", "세대", "세배", "세분", "열대", "두건", "두말")
 
-    /** Words that start like a Sino-Korean numeral but are not numbers. */
-    private val SINO_STOP = listOf("만일", "만점", "만세", "천만에", "천사", "만사", "천천", "만만", "천장", "천대")
+    /** Words that start like a Sino-Korean numeral and counter but are not numbers. */
+    val SINO_STOP =
+        listOf(
+            // unit + counter or unit compounds
+            "만일",
+            "만점",
+            "만세",
+            "천만에",
+            "천사",
+            "만사",
+            "천천",
+            "만만",
+            "천장",
+            "천대",
+            "공백",
+            "공천",
+            "영천",
+            "구조",
+            "일조",
+            "이조",
+            "사조",
+            // digit + counter
+            "사원",
+            "구원",
+            "일원",
+            "이원",
+            "사회",
+            "오일",
+            "일일이",
+            "이점",
+            "오점",
+            "사점",
+            "이분",
+            "구분",
+            "이번",
+            "사번",
+            "일명",
+            "사명",
+            "구명",
+            "오명",
+            "이명",
+        )
 
-    /** Words that are numbers only when a counter follows (`이만 원`, but `이만 갈게`). */
-    private val SINO_BARE_STOP = setOf("이만", "오만")
+    /** Words that are numbers only when a counter follows (`이만 원`, but `이만 갈게`, `할 일만 남았어`). */
+    val SINO_BARE_STOP = setOf("이만", "오만", "일만")
 
     private const val COUNTERS =
         "번째|시간|개월|주일|퍼센트|골드|군데|차례|마리|가지|프로|원|개|번|명|시|분|초|일|월|년|등|위|장|살|세|주|달|회|점|권|잔|병|판|곳|배|칸|줄|층|건|표|대|쌍|겹|G"
     private const val NATIVE_COUNTERS =
         "번째|시간|개월|주일|골드|군데|차례|마리|가지|사람|개|번|명|시|분|등|위|장|살|주|달|회|점|권|잔|병|판|곳|배|칸|줄|층|건|표|대|쌍|겹|G"
+
+    /**
+     * Counters that leave no doubt right after a single digit syllable (`오분`, `삼등`). Ambiguous ones (`장` as in
+     * `사장`, `시` as in `오시면`) need a space; the remaining collisions are in [SINO_STOP].
+     */
+    private const val ATTACHED_COUNTERS = "번째|시간|개월|주일|퍼센트|골드|차례|마리|가지|프로|원|개|번|명|분|초|일|월|년|등|회|점|층|G"
+
+    /** Units of money, share and rank, which follow even `일` and `이` (`일 원`, `이 골드`, `일 등`). */
+    private const val MONEY_COUNTERS = "퍼센트|골드|프로|원|등|G"
 
     /** What may follow a counter: the end of the word or a particle or ending. */
     private const val AFTER =
@@ -227,22 +308,35 @@ internal object FactNumbers {
     /** What may follow a numeral standing alone. */
     private const val ALONE = "(?=$|[^가-힣]|이|가|은|는|을|를|도|만|에|의|과|와|로|야|씩|째|서|뿐|입니다|예요)"
 
-    private const val SINO_DIGIT_CHARS = "영공일이삼사오육륙칠팔구"
-    private const val SINO_UNIT_CHARS = "십백천만억조"
     private const val NOT_AFTER_WORD = "(?<![가-힣0-9])"
+    private const val NUM = "\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?"
+    private const val UNIT = "[십백천만억조]"
 
-    private val ASCII = Regex("(\\d+(?:\\.\\d+){2,})|(\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)([$SINO_UNIT_CHARS]*)")
+    /**
+     * A coefficient (ASCII number or digit syllable) and its units; groups may be spaced after `만억조`. Several
+     * coefficients in a row (`5오천`) are taken in, so the run reads as [UNREADABLE] instead of half a number.
+     */
+    private const val GROUP = "(?:(?:$NUM)|[영공일이삼사오육륙칠팔구])*$UNIT+"
+
+    /**
+     * The last coefficient of a run (`만5`, `천500`). `일` and `이` end a run only before a counter, since after a
+     * number they are mostly a particle or a counter (`오천이야`, `백일 동안`).
+     */
+    private const val TAIL = "(?:$NUM|[영공삼사오육륙칠팔구]|[일이](?=\\s?(?:$COUNTERS)$AFTER)|(?<=[만억조])\\s(?:$NUM))"
+
+    private val ASCII =
+        Regex("(?<![\\d십백천만억조])(\\d+(?:\\.\\d+){2,})|(?<![\\d십백천만억조])(?<![만억조]\\s)($NUM)(?![\\d십백천만억조]|\\.\\d|,\\d{3})")
     private val HOUR = Regex("(?<!\\d)(\\d{1,2})\\s*(?::\\d{2}|시)")
 
-    /** A Sino-Korean numeral with a unit syllable (`오천`, `만`, `이십`), with or without a counter. */
-    private val SINO_COMPOUND =
+    private val RUN =
         Regex(
-            "$NOT_AFTER_WORD([$SINO_DIGIT_CHARS]*[$SINO_UNIT_CHARS][$SINO_DIGIT_CHARS$SINO_UNIT_CHARS]*)" +
-                "(?:\\s?($COUNTERS)$AFTER|$ALONE)",
+            "(?<![\\d.,])($GROUP(?:(?:(?<=[만억조])\\s)?$GROUP)*(?:$TAIL)?)(?:(\\s?)($COUNTERS)$AFTER|()$ALONE)?",
         )
+    private val RUN_PART = Regex("$NUM|[영공일이삼사오육륙칠팔구십백천만억조]")
 
-    /** A lone Sino-Korean digit written apart from its counter (`오 분`). `이`, `일` and `공` are everyday words. */
-    private val SINO_SINGLE = Regex("$NOT_AFTER_WORD([영삼사오육륙칠팔구])\\s+(?:$COUNTERS)$AFTER")
+    private val SINO_ATTACHED = Regex("$NOT_AFTER_WORD([일이삼사오육륙칠팔구])(?:$ATTACHED_COUNTERS)$AFTER")
+    private val SINO_SPACED = Regex("$NOT_AFTER_WORD([영삼사오육륙칠팔구])\\s+(?:$COUNTERS)$AFTER")
+    private val SINO_SPACED_MONEY = Regex("$NOT_AFTER_WORD([일이])\\s+(?:$MONEY_COUNTERS)$AFTER")
 
     private val NATIVE =
         Regex(

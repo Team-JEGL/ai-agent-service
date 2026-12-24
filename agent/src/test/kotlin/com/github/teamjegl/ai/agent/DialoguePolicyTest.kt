@@ -3,6 +3,7 @@ package com.github.teamjegl.ai.agent
 import com.github.teamjegl.ai.agent.dialogue.AllowedFlaw
 import com.github.teamjegl.ai.agent.dialogue.DialogueContext
 import com.github.teamjegl.ai.agent.dialogue.DialogueOutputGuard
+import com.github.teamjegl.ai.agent.dialogue.FactNumbers
 import com.github.teamjegl.ai.agent.dialogue.FlawViolation
 import com.github.teamjegl.ai.agent.dialogue.Persona
 import com.github.teamjegl.ai.agent.dialogue.PersonaCatalog
@@ -121,6 +122,39 @@ class DialoguePolicyTest {
             "남은 건 다섯이야.",
             "남은 자리는 둘이야.",
             "오 분 뒤에 열려.",
+            // Second review: single Han digits, circled ideographs and units written together.
+            "참가비는 五G야.",
+            "참가비는 ㊄G야.",
+            "참가비는 五円이야.",
+            "참가비는 三개야.",
+            "마감은 五월 七일이야.",
+            "참가비는 七G야.",
+            "보상은 ㊂개야.",
+            "참가비는 二十G야.",
+            // Second review: Korean numerals written together with their unit.
+            "마감은 오월 칠일이야.",
+            "참가비는 오G야.",
+            "참가비는 오원입니다.",
+            "참가비는 사골드야.",
+            "오분 뒤에 열려.",
+            "보상은 삼등이야.",
+            "수수료는 오프로야.",
+            "수수료는 삼퍼센트야.",
+            "마감은 구월 삼일이야.",
+            "참가비는 육골드야.",
+            "보상은 팔등이야.",
+            "기간은 사개월이야.",
+            "이층으로 올라와.",
+            "칠번째 창구야.",
+            "구시간 걸려.",
+            "참가비는 삼원이야.",
+            "삼번 창구야.",
+            // Second review: `일` and `이` before money, share and rank units.
+            "참가비는 일 원이야.",
+            "참가비는 이 골드야.",
+            "보상은 일 등 이야.",
+            "수수료는 이 퍼센트야.",
+            "보상은 이 등이야.",
         ],
     )
     fun `numbers in any script or in Korean words must be server facts`(answer: String) {
@@ -144,10 +178,87 @@ class DialoguePolicyTest {
             "조회는 저쪽 창구에서 해.",
             "인터넷은 안 돼.",
             "사장님은 구분해서 버려 달래.",
+            // Second review: everyday sentences that must keep passing.
+            "할 일만 남았어요. 금방 끝나요!",
+            "그런 일만 아니면 괜찮아요.",
+            "일만 하면 지쳐.",
+            "천만다행이네요!",
+            "도움에 일조할 수 있어서 기뻐요!",
+            "이 일은 내일도 계속할 수 있어.",
+            "네, 서명해 주시면 됩니다.",
+            "안녕하세요! 오늘 날씨 정말 좋네요.",
+            // Words that look like a digit and a unit written together.
+            "사원 앞에서 만나.",
+            "구원 투수가 왔어.",
+            "너도 모임의 일원이야.",
+            "사회 시간에 배웠어.",
+            "오일을 갈아야 해.",
+            "일일이 확인했어.",
+            "이점이 많아.",
+            "오점을 남기지 마.",
+            "이분이 도와줄 거야.",
+            "이번에는 꽃집이야.",
+            "사번을 적어 줘.",
+            "일명 꽃길이야.",
+            "사명감이 대단해.",
+            "공백을 지워 줘.",
+            "구조를 바꿨어.",
+            "구조대가 왔어.",
+            "천사 같아.",
+            "만일을 대비해.",
+            "만세!",
+            "천장이 높아.",
+            "공원에서 만나.",
+            "기억해 줘.",
+            "프로그램을 열어.",
+            "이 원칙은 중요해.",
         ],
     )
     fun `everyday words that look like numerals are not numbers`(answer: String) {
         assertThat(guard.check(answer, emptySet()).violations).isEmpty()
+    }
+
+    @Test
+    fun `a run mixing digits, numeral syllables and units is read as one value`() {
+        // Second review: the leading unit used to be dropped, so a wrong amount passed.
+        assertThat(guard.check("참가비는 만5천 원이야.", setOf("5000원")).violations).containsExactly(FlawViolation.UNVERIFIED_FACT)
+        assertThat(guard.check("참가비는 천500G야.", setOf("500원")).violations).containsExactly(FlawViolation.UNVERIFIED_FACT)
+        assertThat(guard.check("참가비는 십5G야.", setOf("5")).violations).containsExactly(FlawViolation.UNVERIFIED_FACT)
+        assertThat(guard.check("참가비는 3만2천G야.", setOf("2000")).violations).containsExactly(FlawViolation.UNVERIFIED_FACT)
+        assertThat(guard.check("참가비는 백20G야.", setOf("20")).violations).containsExactly(FlawViolation.UNVERIFIED_FACT)
+        assertThat(guard.check("참가비는 만 오천 원이야.", setOf("5000")).violations).containsExactly(FlawViolation.UNVERIFIED_FACT)
+
+        // The same runs pass when they state the fact exactly, spaced or not.
+        val fifteenThousand = setOf("15,000원")
+        listOf(
+            "참가비는 만5천 원이야.",
+            "참가비는 1만 5천원이야.",
+            "참가비는 1만5천원이야.",
+            "참가비는 일만 오천 원이야.",
+            "참가비는 만 오천 원이야.",
+            "참가비는 1만 5000원이야.",
+            "참가비는 15,000원이야.",
+        ).forEach { assertThat(guard.check(it, fifteenThousand).violations).describedAs(it).isEmpty() }
+        assertThat(guard.check("참가비는 천500G야.", setOf("1500")).passed).isTrue()
+        assertThat(guard.check("참가비는 십5G야.", setOf("15")).passed).isTrue()
+        assertThat(guard.check("참가비는 3만2천G야.", setOf("32,000G")).passed).isTrue()
+        assertThat(guard.check("상금은 1억 2천만 원이야.", setOf("120000000")).passed).isTrue()
+        assertThat(guard.check("상금은 1,000만 원이야.", setOf("10,000,000원")).passed).isTrue()
+        assertThat(guard.check("상금은 1,000만 원이야.", setOf("1000")).violations).containsExactly(FlawViolation.UNVERIFIED_FACT)
+        assertThat(guard.check("참가비는 五千G야.", setOf("5000")).passed).isTrue()
+        assertThat(guard.check("마감은 五월 七일이야.", setOf("5월 7일")).passed).isTrue()
+        assertThat(guard.check("마감은 오월 칠일이야.", setOf("05-07")).passed).isTrue()
+        assertThat(guard.check("백일 동안 열려.", setOf("100일")).passed).isTrue()
+        assertThat(guard.check("참가비는 오천이야.", setOf("5000")).passed).isTrue()
+        assertThat(guard.check("참가비는 삼천이 넘어.", setOf("3000")).passed).isTrue()
+    }
+
+    @Test
+    fun `a run that cannot be read as one value is held, whatever the facts`() {
+        listOf("참가비는 5오천 원이야.", "참가비는 사오백 원이야.", "참가비는 3오만 원이야.").forEach { answer ->
+            val facts = setOf("5", "500", "5000", "50000", "3")
+            assertThat(guard.check(answer, facts).violations).describedAs(answer).containsExactly(FlawViolation.UNVERIFIED_FACT)
+        }
     }
 
     @Test
@@ -192,6 +303,76 @@ class DialoguePolicyTest {
         // Lists are not read as thousands.
         assertThat(guard.check("1,2,3번 창구로 가.", setOf("1", "2", "3")).passed).isTrue()
         assertThat(guard.check("1,2,3번 창구로 가.", setOf("123")).violations).containsExactly(FlawViolation.UNVERIFIED_FACT)
+    }
+
+    @Test
+    fun `the everyday-word exceptions are pinned`() {
+        // Changing these lists changes what the guard lets through; update this test on purpose only.
+        assertThat(FactNumbers.SINO_STOP).containsExactlyInAnyOrder(
+            "만일",
+            "만점",
+            "만세",
+            "천만에",
+            "천사",
+            "만사",
+            "천천",
+            "만만",
+            "천장",
+            "천대",
+            "공백",
+            "공천",
+            "영천",
+            "구조",
+            "일조",
+            "이조",
+            "사조",
+            "사원",
+            "구원",
+            "일원",
+            "이원",
+            "사회",
+            "오일",
+            "일일이",
+            "이점",
+            "오점",
+            "사점",
+            "이분",
+            "구분",
+            "이번",
+            "사번",
+            "일명",
+            "사명",
+            "구명",
+            "오명",
+            "이명",
+        )
+        assertThat(FactNumbers.SINO_BARE_STOP).containsExactlyInAnyOrder("이만", "오만", "일만")
+        assertThat(FactNumbers.NATIVE_STOP).containsExactlyInAnyOrder(
+            "하나도",
+            "한번",
+            "한시적",
+            "한시도",
+            "한시바",
+            "한시름",
+            "한층",
+            "한때",
+            "세대",
+            "세배",
+            "세분",
+            "열대",
+            "두건",
+            "두말",
+        )
+    }
+
+    @Test
+    fun `each everyday-word exception is no number, but the same syllables with a counter still are`() {
+        (FactNumbers.SINO_STOP + FactNumbers.SINO_BARE_STOP).forEach { word ->
+            assertThat(FactNumbers.values(FactNumbers.normalize("$word 이야기"))).describedAs(word).isEmpty()
+        }
+        assertThat(guard.check("이만 원이야.", emptySet()).violations).containsExactly(FlawViolation.UNVERIFIED_FACT)
+        assertThat(guard.check("일만 원이야.", emptySet()).violations).containsExactly(FlawViolation.UNVERIFIED_FACT)
+        assertThat(guard.check("사 원이야.", emptySet()).violations).containsExactly(FlawViolation.UNVERIFIED_FACT)
     }
 
     @Test
