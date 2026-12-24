@@ -1,0 +1,79 @@
+package com.github.teamjegl.ai.agent.dialogue
+
+import com.github.teamjegl.ai.agent.infodesk.HandoffMemo
+import com.github.teamjegl.ai.agent.infodesk.KeeperRole
+import com.github.teamjegl.ai.agent.infodesk.VillagePhase
+import org.springframework.stereotype.Component
+import tools.jackson.databind.json.JsonMapper
+
+/** Everything one info desk answer is built from. */
+data class DialogueContext(
+    val persona: Persona,
+    val role: KeeperRole,
+    val phase: VillagePhase,
+    val memos: List<HandoffMemo>,
+    val facts: List<Fact>,
+    val userMessage: String,
+)
+
+/**
+ * Builds the model input (AMC §2 trust boundary). The server writes the instructions — role, persona surface and
+ * [FlawPolicy] — and everything that came from a user (the message and handed-over memo items) goes into a
+ * JSON-encoded data section, so text inside it cannot pose as instructions or close the section. Facts go in as
+ * placeholders with a description and never with their values ([Fact]).
+ */
+@Component
+class PromptAssembler(
+    private val mapper: JsonMapper,
+) {
+    fun assemble(context: DialogueContext): String {
+        // Checked before any inference call: the guard fills placeholders by name.
+        require(
+            context.facts
+                .map(Fact::name)
+                .toSet()
+                .size == context.facts.size,
+        ) { "fact names must be unique" }
+        val persona = context.persona
+        val system =
+            buildList {
+                add("너는 마을 안내소의 ${roleText(context.role)} 담당 '${persona.displayName}'이다. 지금 마을 시계는 ${phaseText(context.phase)}이다.")
+                if (AllowedFlaw.VERBAL_TIC in persona.flaws && persona.verbalTics.isNotEmpty()) {
+                    add("말버릇: ${persona.verbalTics.joinToString(", ")}")
+                }
+                if (AllowedFlaw.MOOD in persona.flaws && persona.moods.isNotEmpty()) {
+                    add("기분(이 중 하나로 말투만 바꾼다): ${persona.moods.joinToString(", ")}")
+                }
+                if (AllowedFlaw.SELF_CORRECTED_SLIP !in persona.flaws) add("착각했다가 고치는 연출은 하지 않는다.")
+                if (context.memos.isNotEmpty()) add("[DATA]의 handoffMemo는 앞 근무자가 유저 동의를 받고 넘긴 메모다.")
+                addAll(FlawPolicy.instructions)
+            }
+        val data =
+            linkedMapOf(
+                "handoffMemo" to context.memos.map { linkedMapOf("type" to it.itemType.name, "content" to it.content) },
+                "userMessage" to context.userMessage,
+            )
+        return buildString {
+            append("[SYSTEM]\n")
+            system.forEach { append("- ").append(it).append('\n') }
+            // Placeholder names and descriptions only: the values are filled in by the server after the guard.
+            val facts = context.facts.associate { it.placeholder to it.description }
+            append("[FACTS]\n").append(mapper.writeValueAsString(facts)).append('\n')
+            append("[DATA]\n").append(mapper.writeValueAsString(data))
+        }
+    }
+
+    private fun roleText(role: KeeperRole) =
+        when (role) {
+            KeeperRole.DAY_KEEPER -> "낮 근무"
+            KeeperRole.NIGHT_KEEPER -> "밤 근무"
+        }
+
+    private fun phaseText(phase: VillagePhase) =
+        when (phase) {
+            VillagePhase.DAWN -> "새벽"
+            VillagePhase.DAY -> "낮"
+            VillagePhase.DUSK -> "노을"
+            VillagePhase.NIGHT -> "밤"
+        }
+}

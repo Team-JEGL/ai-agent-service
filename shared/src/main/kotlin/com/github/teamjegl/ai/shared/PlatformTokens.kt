@@ -42,6 +42,7 @@ data class Caller(
 )
 
 /** Builds the token verification port and the request authorization rules shared by both services. */
+@Suppress("TooManyFunctions") // One rule factory per token kind (service, user, admin) keeps the rules in one place.
 object PlatformTokens {
     private const val REQUIRED_SCOPE = "ai.requiredScope"
     private const val DENIAL = "ai.denialCode"
@@ -90,6 +91,10 @@ object PlatformTokens {
     /** Requires a service token carrying [scope]. User tokens on service endpoints get 403. */
     fun service(scope: String): AuthorizationManager<RequestAuthorizationContext> =
         rule(scope) { jwt -> if (kind(jwt) == TokenKind.SERVICE) null else "AUTH_FORBIDDEN" }
+
+    /** Requires a user token carrying [scope]; the caller acts on its own data only (`sub`). Service tokens get 403. */
+    fun user(scope: String): AuthorizationManager<RequestAuthorizationContext> =
+        rule(scope) { jwt -> if (kind(jwt) == TokenKind.USER) null else "AUTH_FORBIDDEN" }
 
     /** Requires an ADMIN user token with [scope] and MFA in this authentication (D-V41-28 Kill Switch). */
     fun admin(scope: String): AuthorizationManager<RequestAuthorizationContext> =

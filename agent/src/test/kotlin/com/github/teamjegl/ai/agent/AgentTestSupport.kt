@@ -85,3 +85,30 @@ object EventContract {
         return if (consistent) errors else errors + "aggregate ID must match partitionkey and subject"
     }
 }
+
+/** Validates response bodies against the component schemas of the repository's agent OpenAPI draft. */
+object ApiContract {
+    private val json =
+        com.fasterxml.jackson.databind
+            .ObjectMapper()
+    private val registry = SchemaRegistry.withDefaultDialect(SpecificationVersion.DRAFT_2020_12)
+    private val defs by lazy {
+        val yaml =
+            com.fasterxml.jackson.databind.ObjectMapper(
+                com.fasterxml.jackson.dataformat.yaml
+                    .YAMLFactory(),
+            )
+        val spec = yaml.readTree(File("../contracts/openapi/ai-agent.openapi.yaml"))
+        json.readTree(json.writeValueAsString(spec.at("/components/schemas")).replace("#/components/schemas/", "#/\$defs/"))
+    }
+
+    fun errors(
+        schema: String,
+        body: String,
+    ): List<String> {
+        val document = json.createObjectNode()
+        document.put("\$ref", "#/\$defs/$schema")
+        document.set<com.fasterxml.jackson.databind.JsonNode>("\$defs", defs)
+        return registry.getSchema(document).validate(json.readTree(body)).map { it.toString() }
+    }
+}
