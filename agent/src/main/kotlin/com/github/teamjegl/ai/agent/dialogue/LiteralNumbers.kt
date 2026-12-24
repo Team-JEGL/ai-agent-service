@@ -5,18 +5,22 @@ import java.text.Normalizer
 /**
  * Finds numbers the model wrote itself. Under the placeholder scheme ([Fact]) a model answer states no number at
  * all; every server-verified value arrives through a placeholder. So this does not read numbers or compare them
- * with anything. It only decides, by three fixed rules, whether the text contains one:
+ * with anything. It only decides, by fixed rules, whether the text contains one:
  *
  * 1. a digit in any script (ASCII, full-width `５`, circled `⑤`, `❺`, Arabic-Indic `٥`, Roman `Ⅻ`…), read after
  *    NFKC and before it;
  * 2. a Han numeral (`五`, `千`, `㊄` after NFKC);
- * 3. a Korean numeral word directly followed by a numeral unit (`오천 원`, `세 개`, `열두시`, `오월 칠일`):
- *    numeral syllables at the start of a word, at most one space, a unit from [UNITS], and then the end of the
- *    word or a particle.
+ * 3. a Korean numeral word at the start of a word, at most one space, and a numeral unit — whatever follows the
+ *    unit (`오천 원보다`, `열 시네요`, `세 개라고`, `삼 일간`). Units come in two kinds:
+ *    - [UNITS] take any numeral (`이 분`, `오 일`, `삼 점`, `오천 원`);
+ *    - [NATIVE_UNITS] count with native numerals (`두 시`, `세 개`, `한 달`, `두 시간`) or with compounds and
+ *      `십백천만억조` (`십이 시`, `백 개`), never with one Sino-Korean digit alone. So one digit syllable before
+ *      them is no number: the honorific `-시-` (`오시는`, `사시는`), `일시`, `이 시간`, `이 달`, `사 달라고`;
+ * 4. the month names `유월` and `시월`.
  *
- * There is no list of everyday words: `이분`, `사원`, `오일` count as numbers because they are a numeral and a
- * unit, while a Korean numeral with no unit (`오천이야`, `하나만`) does not count. That residual risk is
- * documented in the README instead of being patched word by word.
+ * There is no list of everyday words: `이분`, `사원`, `만일`, `이 일은` count as numbers because they are a
+ * numeral and a unit that really can mean a number (`이 분` is two minutes), while a Korean numeral with no unit
+ * (`오천이야`, `하나만`) does not count. Both are documented in the README instead of being patched word by word.
  */
 internal object LiteralNumbers {
     /** NFKC with invisible format characters (zero-width space) dropped, so they cannot split a number. */
@@ -53,17 +57,24 @@ internal object LiteralNumbers {
         "다섯|여섯|일곱|여덟|아홉|하나|스물|스무|서른|마흔|예순|일흔|여든|아흔|한|둘|두|셋|세|석|넷|네|넉|열|쉰|" +
             "[일이삼사오육륙칠팔구십백천만억조]"
 
-    /**
-     * Units of the server-decided domains: money, share, dates and times, counts, rank, score, multiples. The
-     * single knob of rule 3; longer units first so `시간` is not read as `시`.
-     */
-    const val UNITS = "번째|퍼센트|골드|프로|개월|주일|시간|[Gg%]|원|년|월|일|시|분|초|개|명|등|점|배|장|달"
+    /** One Sino-Korean digit syllable: no number before a [NATIVE_UNITS] unit when it stands alone. */
+    const val SINO_DIGIT = "[일이삼사오육륙칠팔구]"
 
     /**
-     * What may follow the unit: the end of the word (not a Latin letter, so `이 game` is no `G`), or the first
-     * syllable of a particle or copula.
+     * Units of the server-decided domains that take any numeral: money, share, dates, minutes and seconds, people,
+     * rank, score, multiples. Longer units first so `개월` is not read as `개`. `G` is not followed by a Latin
+     * letter (`Game`).
      */
-    const val AFTER_UNIT = "(?=$|[^가-힣A-Za-z]|[이가은는을를에의도만과와로으야예입요쯤씩째까부짜전후뒤동정마밖인])"
+    const val UNITS = "퍼센트|골드|프로|개월|주일|G(?![A-Za-z])|%|원|년|월|일|분|초|명|등|점|배"
 
-    private val KOREAN = Regex("(?<![가-힣])(?:$NUMERALS)+\\s?(?:$UNITS)$AFTER_UNIT")
+    /** Units counted with native numerals: hours, durations, months as a count, items, sheets, ordinals. */
+    const val NATIVE_UNITS = "번째|시간|시|개|장|달"
+
+    private val KOREAN =
+        Regex(
+            "(?<![가-힣])(?:" +
+                "(?:$NUMERALS)+\\s?(?:$UNITS)|" +
+                "(?!$SINO_DIGIT\\s?(?:$NATIVE_UNITS))(?:$NUMERALS)+\\s?(?:$NATIVE_UNITS)|" +
+                "[유시]\\s?월)",
+        )
 }

@@ -97,6 +97,9 @@ class DialoguePolicyTest {
             // A staged mistake made only of server-issued values is still a staged mistake.
             "참가비는 {{price}}야. 아, 아니 {{fee}}!",
             "교대는 {{handover}}이야. 아차, 착각했어. {{deadline}}이야.",
+            // 4th review: `아니야` after something has been said.
+            "참가비는 {{price}}야. 아, 아니야! {{fee}}야.",
+            "참가비는 {{price}}예요. 아뇨, {{fee}}예요.",
         ],
     )
     fun `staged mistakes written to slip past the first guard are held`(answer: String) {
@@ -202,15 +205,20 @@ class DialoguePolicyTest {
             "만세!",
             "공원에서 만나.",
             "영원히 기억할게.",
-            "이 원칙은 중요해.",
-            "이 프로그램을 열어.",
             "이 game은 재밌어.",
             "오시면 바로 안내해 드릴게요.",
-            "구분해서 버려 줘.",
+            "처음 오시는 분은 이쪽이에요.",
+            "사시는 곳이 어디예요?",
+            "일시 정지됐어요.",
+            "이 시간에는 문을 닫아요.",
+            "이 달의 행사예요.",
+            "이 개는 순해요.",
+            "이 장소는 조용해요.",
+            "아니에요, 참가비는 {{price}}예요.",
         ],
     )
     fun `everyday words without a numeral unit pass`(answer: String) {
-        assertThat(guard.check(answer).violations).isEmpty()
+        assertThat(guard.check(answer, GuardCases.facts).violations).isEmpty()
     }
 
     @ParameterizedTest
@@ -221,11 +229,21 @@ class DialoguePolicyTest {
             "구분이 중요해.",
             "만일을 대비해.",
             "이 일은 내가 도와줄게.",
-            "처음 오시는 분은 이쪽이에요.",
+            "이 원칙은 중요해.",
+            "이 프로그램을 열어.",
+            "구분해서 버려 줘.",
+            "알아 두시면 좋아요.",
         ],
     )
     fun `everyday words that are a numeral and a unit are held, by the rule and without exceptions`(answer: String) {
         assertThat(guard.check(answer).violations).containsExactly(FlawViolation.LITERAL_NUMBER)
+    }
+
+    @Test
+    fun `the 4th review's info desk sentences pass unless they hold a numeral and a unit`() {
+        val held = GuardCases.infoDesk.filterNot { guard.check(it).passed }
+        assertThat(GuardCases.infoDesk).hasSize(20)
+        assertThat(held).containsExactlyInAnyOrderElementsOf(GuardCases.infoDeskHeldByDesign)
     }
 
     @ParameterizedTest
@@ -237,6 +255,10 @@ class DialoguePolicyTest {
             "남은 자리는 하나야.",
             "투표는 한번만 할 수 있어.",
             "총 다섯 번이야.",
+            // One Sino-Korean digit alone before a unit counted with native numerals (standard: 다섯 시, 세 개, 두 장).
+            "교대는 오 시야.",
+            "보상은 삼 개야.",
+            "티켓은 이 장이야.",
         ],
     )
     fun `residual risk - a Korean numeral with no unit is not a number (README)`(answer: String) {

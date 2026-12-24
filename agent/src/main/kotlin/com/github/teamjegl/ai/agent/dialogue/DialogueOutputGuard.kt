@@ -59,7 +59,8 @@ class DialogueOutputGuard {
         if (placeholders.any { it.groupValues[1] !in issued } || withoutPlaceholders.any { it == '{' || it == '}' }) {
             violations += FlawViolation.UNKNOWN_PLACEHOLDER
         }
-        val literal = LiteralNumbers.containsAny(answer, withoutPlaceholders)
+        // `{{handover}} 반` changes a server time by half an hour; `반` right after a fact is a number too.
+        val literal = LiteralNumbers.containsAny(answer, withoutPlaceholders) || HALF_AFTER_FACT.containsMatchIn(text)
         if (literal) violations += FlawViolation.LITERAL_NUMBER
         if (stagedFact(text, placeholders.isNotEmpty() || literal)) violations += FlawViolation.STAGED_FACT_ERROR
         if (DEFERRAL.any { it.containsMatchIn(text) }) violations += FlawViolation.DEFERRED_ANSWER
@@ -81,7 +82,8 @@ class DialogueOutputGuard {
         text: String,
         statesFact: Boolean,
     ): Boolean {
-        val correction = CORRECTION.mapNotNull { it.find(text)?.range?.first }.minOrNull() ?: return false
+        val midAnswer = MID_ANSWER_CORRECTION.findAll(text).map { it.range.first }.firstOrNull { text.substring(0, it).isNotBlank() }
+        val correction = (CORRECTION.mapNotNull { it.find(text)?.range?.first } + listOfNotNull(midAnswer)).minOrNull() ?: return false
         if (statesFact || FACT.any { it.containsMatchIn(text) }) return true
         val days = RELATIVE_DAY.findAll(text).map { it.range.first }.toList()
         return days.size >= 2 || days.any { it >= correction }
@@ -90,6 +92,15 @@ class DialogueOutputGuard {
     private companion object {
         /** A well-formed placeholder: `{{name}}` with a [Fact.NAME]. */
         val PLACEHOLDER = Regex("\\{\\{([a-z][a-z_]{0,31})\\}\\}")
+
+        /** `반` (half) right after a placeholder. */
+        val HALF_AFTER_FACT = Regex("\\{\\{[a-z][a-z_]{0,31}\\}\\}\\s?반")
+
+        /**
+         * `아니야`, `아니에요`, `아뇨`, `아닌데`: a correction only after something has been said ("{{price}}야. 아, 아니야!"),
+         * not when it opens the answer to the user's question ("아니에요, 참가비는 {{price}}예요.").
+         */
+        val MID_ANSWER_CORRECTION = Regex("(?<![가-힣])(아니(야|에요|예요|었어|었네)|아닙니다|아뇨|아닌데)")
 
         /** Markers of correcting oneself mid-answer. */
         val CORRECTION =

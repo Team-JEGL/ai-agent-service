@@ -27,6 +27,13 @@ class PromptAssembler(
     private val mapper: JsonMapper,
 ) {
     fun assemble(context: DialogueContext): String {
+        // Checked before any inference call: the guard fills placeholders by name.
+        require(
+            context.facts
+                .map(Fact::name)
+                .toSet()
+                .size == context.facts.size,
+        ) { "fact names must be unique" }
         val persona = context.persona
         val system =
             buildList {
