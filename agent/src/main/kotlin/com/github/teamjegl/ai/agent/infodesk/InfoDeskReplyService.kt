@@ -3,6 +3,7 @@ package com.github.teamjegl.ai.agent.infodesk
 import com.github.teamjegl.ai.agent.AgentProperties
 import com.github.teamjegl.ai.agent.dialogue.DialogueContext
 import com.github.teamjegl.ai.agent.dialogue.DialogueOutputGuard
+import com.github.teamjegl.ai.agent.dialogue.Fact
 import com.github.teamjegl.ai.agent.dialogue.FlawViolation
 import com.github.teamjegl.ai.agent.dialogue.PersonaCatalog
 import com.github.teamjegl.ai.agent.dialogue.PromptAssembler
@@ -76,15 +77,14 @@ class InfoDeskReplyService(
     private val ids = UuidV7Generator()
 
     /**
-     * [facts] are the server-decided values the answer may state, as the caller has them (`2026-12-24`, `19:00`,
-     * `1,000G`). The guard splits each into its numbers and every number in the answer must be one of those, so an
-     * answer that states a fact exactly passes while one that invents or misstates a number, date, reward or price
-     * is held (Duet-D04).
+     * [facts] are the server-verified values the answer may state (a price, a date, a time, a count). The model is
+     * told only their placeholders and descriptions; it writes `{{name}}` and the server fills in the value after the
+     * guard has checked that the answer uses no other placeholder and writes no number itself (Duet-D04).
      */
     fun reply(
         userId: UUID,
         message: String,
-        facts: Map<String, String> = emptyMap(),
+        facts: List<Fact> = emptyList(),
     ): InfoDeskReply {
         val settings = properties.infoDesk
         val length = message.codePointCount(0, message.length)
@@ -104,9 +104,10 @@ class InfoDeskReplyService(
         val task = tasks.open(keeper.agentId, FEATURE)
         val result = model.infer(InferenceCall(task.id, FEATURE, settings.modelId, input, ids.next(), task.deadline))
         if (result !is InferenceResult.Completed) return InfoDeskReply.Failed(shift.role, shift.phase.phase, result)
-        val verdict = guard.check(result.output, facts.values.toSet())
-        return if (verdict.passed) {
-            InfoDeskReply.Answered(shift.role, shift.phase.phase, result.output)
+        val verdict = guard.check(result.output, facts)
+        val text = verdict.text
+        return if (text != null) {
+            InfoDeskReply.Answered(shift.role, shift.phase.phase, text)
         } else {
             InfoDeskReply.Held(shift.role, shift.phase.phase, verdict.violations)
         }

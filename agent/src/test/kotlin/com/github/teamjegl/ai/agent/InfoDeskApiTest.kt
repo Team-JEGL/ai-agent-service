@@ -216,28 +216,45 @@ class InfoDeskApiTest
             assertThat(model.calls.single().modelId).isEqualTo("mock:fixture-v1")
 
             clock.now = kst("20:00")
-            val nightAnswer = desk.reply(user, "안녕하세요", mapOf("handover" to "7"))
+            val handover = GuardCases.facts.single { it.name == "handover" }
+            val nightAnswer = desk.reply(user, "안녕하세요", listOf(handover))
             assertThat(
                 nightAnswer,
             ).isEqualTo(InfoDeskReply.Answered(KeeperRole.NIGHT_KEEPER, VillagePhase.NIGHT, "Mock inference completed."))
-            assertThat(model.calls.last().input).contains("테스트 밤지기", "테스트 손님", "\"handover\":\"7\"")
+            // The model is told the placeholder and what it means, never the value.
+            assertThat(model.calls.last().input).contains("테스트 밤지기", "테스트 손님", "\"{{handover}}\":\"아침 교대 시각\"")
+            assertThat(model.calls.last().input).doesNotContain("7시")
 
             model.output = "그건 나중에 알려 줄게."
             assertThat((desk.reply(user, "질문") as InfoDeskReply.Held).violations).containsExactly(FlawViolation.DEFERRED_ANSWER)
             model.output = "참가비는 3G야. 아, 아니 5G!"
-            assertThat((desk.reply(user, "질문", mapOf("fee" to "5")) as InfoDeskReply.Held).violations)
-                .containsExactlyInAnyOrder(FlawViolation.STAGED_FACT_ERROR, FlawViolation.UNVERIFIED_FACT)
+            assertThat((desk.reply(user, "질문", GuardCases.facts) as InfoDeskReply.Held).violations)
+                .containsExactlyInAnyOrder(FlawViolation.STAGED_FACT_ERROR, FlawViolation.LITERAL_NUMBER)
 
-            // Facts as the caller has them: an exact answer passes, a wrong number is held.
-            val facts = mapOf("handover" to "07:00", "date" to "2026-12-25", "fee" to "1,000G")
-            model.output = "교대는 2026년 12월 25일 아침 7시, 참가비는 1,000G야."
-            assertThat(desk.reply(user, "질문", facts)).isInstanceOf(InfoDeskReply.Answered::class.java)
-            model.output = "교대는 07:00이고 참가비는 천 골드야."
-            assertThat(desk.reply(user, "질문", facts)).isInstanceOf(InfoDeskReply.Answered::class.java)
-            model.output = "교대는 아침 8시, 참가비는 1,000G야."
-            assertThat((desk.reply(user, "질문", facts) as InfoDeskReply.Held).violations).containsExactly(FlawViolation.UNVERIFIED_FACT)
-            model.output = "참가비는 오천 원이야."
-            assertThat((desk.reply(user, "질문", facts) as InfoDeskReply.Held).violations).containsExactly(FlawViolation.UNVERIFIED_FACT)
+            // The model writes placeholders; the server fills in the verified values.
+            model.output = "교대는 {{deadline}}까지 신청하고, 참가비는 {{price}}야. 아침 교대는 {{handover}}!"
+            assertThat(desk.reply(user, "질문", GuardCases.facts)).isEqualTo(
+                InfoDeskReply.Answered(
+                    KeeperRole.NIGHT_KEEPER,
+                    VillagePhase.NIGHT,
+                    "교대는 2026년 12월 25일 19시 30분까지 신청하고, 참가비는 1,000G야. 아침 교대는 7시!",
+                ),
+            )
+            // A placeholder the server did not issue for this answer is held, even one it issues elsewhere.
+            model.output = "참가비는 {{price}}야."
+            assertThat((desk.reply(user, "질문", listOf(handover)) as InfoDeskReply.Held).violations)
+                .containsExactly(FlawViolation.UNKNOWN_PLACEHOLDER)
+            model.output = "보상은 {{bonus}}야."
+            assertThat((desk.reply(user, "질문", GuardCases.facts) as InfoDeskReply.Held).violations)
+                .containsExactly(FlawViolation.UNKNOWN_PLACEHOLDER)
+
+            // The fake model writes each review bypass itself: every one is held, none is shown.
+            GuardCases.bypasses.forEach { output ->
+                model.output = output
+                val reply = desk.reply(user, "질문", GuardCases.facts)
+                assertThat(reply).describedAs(output).isInstanceOf(InfoDeskReply.Held::class.java)
+                assertThat((reply as InfoDeskReply.Held).violations).describedAs(output).contains(FlawViolation.LITERAL_NUMBER)
+            }
 
             assertThatThrownBy { desk.reply(user, " ") }.isInstanceOf(ProblemException::class.java)
             assertThatThrownBy { desk.reply(user, "가".repeat(1001)) }.isInstanceOf(ProblemException::class.java)

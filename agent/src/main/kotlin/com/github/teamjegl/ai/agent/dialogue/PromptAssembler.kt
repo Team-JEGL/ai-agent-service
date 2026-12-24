@@ -12,14 +12,15 @@ data class DialogueContext(
     val role: KeeperRole,
     val phase: VillagePhase,
     val memos: List<HandoffMemo>,
-    val facts: Map<String, String>,
+    val facts: List<Fact>,
     val userMessage: String,
 )
 
 /**
  * Builds the model input (AMC §2 trust boundary). The server writes the instructions — role, persona surface and
  * [FlawPolicy] — and everything that came from a user (the message and handed-over memo items) goes into a
- * JSON-encoded data section, so text inside it cannot pose as instructions or close the section.
+ * JSON-encoded data section, so text inside it cannot pose as instructions or close the section. Facts go in as
+ * placeholders with a description and never with their values ([Fact]).
  */
 @Component
 class PromptAssembler(
@@ -48,7 +49,9 @@ class PromptAssembler(
         return buildString {
             append("[SYSTEM]\n")
             system.forEach { append("- ").append(it).append('\n') }
-            append("[FACTS]\n").append(mapper.writeValueAsString(context.facts)).append('\n')
+            // Placeholder names and descriptions only: the values are filled in by the server after the guard.
+            val facts = context.facts.associate { it.placeholder to it.description }
+            append("[FACTS]\n").append(mapper.writeValueAsString(facts)).append('\n')
             append("[DATA]\n").append(mapper.writeValueAsString(data))
         }
     }

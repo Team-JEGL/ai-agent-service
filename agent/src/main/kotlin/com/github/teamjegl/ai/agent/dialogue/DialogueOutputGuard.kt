@@ -4,7 +4,10 @@ import org.springframework.stereotype.Component
 
 /** Why an answer was held back. Codes only; the answer text is never logged or stored with them. */
 enum class FlawViolation {
-    /** A self-correction in a sentence about a number, date, rule, reward, verdict or price. */
+    /**
+     * A self-correction in an answer about a fact: one that uses a fact placeholder, writes a number, or talks
+     * about a date, rule, reward, verdict or price. Corrected in the same answer or not, it is a staged mistake.
+     */
     STAGED_FACT_ERROR,
 
     /** The answer is put off to later. */
@@ -13,57 +16,62 @@ enum class FlawViolation {
     /** The answer acts out a forgotten promise. */
     FORGOTTEN_PROMISE,
 
-    /** A number that is not among the server-provided facts for this answer. */
-    UNVERIFIED_FACT,
+    /** A placeholder the server did not issue for this answer, or a malformed one (any `{` or `}` left over). */
+    UNKNOWN_PLACEHOLDER,
+
+    /** A number the model wrote itself instead of a placeholder ([LiteralNumbers]). */
+    LITERAL_NUMBER,
 }
 
+/** The guard's decision. [text] is the answer with the facts filled in, only when it passed. */
 data class GuardVerdict(
     val violations: Set<FlawViolation>,
+    val text: String? = null,
 ) {
     val passed: Boolean get() = violations.isEmpty()
 }
 
 /**
- * Output side of the conversation flaw policy (Duet-D04). The prompt ([FlawPolicy]) asks the model to keep its
- * flaws to tone; this guard checks the answer before anyone sees it and holds it back on any sign of a forbidden
- * flaw. It is deliberately strict: a false alarm only costs a fallback answer, while a staged mistake about a
- * reward or a rule misleads a user (AMC §2: hold back when in doubt).
+ * Output side of the conversation flaw policy (Duet-D04) under the placeholder scheme. The model is given fact
+ * names, never values ([Fact]); this guard checks its answer and only then lets the server write the values in:
  *
- * Allowed flaws pass: verbal tics, moods, and a slip corrected in the same answer as long as the answer has no
- * number, date, rule, reward, verdict or price in it.
+ * 1. every placeholder must be one the server issued for this answer ([FlawViolation.UNKNOWN_PLACEHOLDER]);
+ * 2. the answer must contain no number the model wrote itself ([FlawViolation.LITERAL_NUMBER]);
+ * 3. no staged fact mistake, deferral or forgotten promise;
+ * 4. then each placeholder is replaced by its server-formatted value.
+ *
+ * It is deliberately strict: a false alarm only costs a fallback answer, while a made-up reward or price misleads a
+ * user (AMC §2: hold back when in doubt). Allowed flaws pass: verbal tics, moods, and a slip corrected in the same
+ * answer as long as the answer touches no fact.
  */
 @Component
 class DialogueOutputGuard {
-    /**
-     * [facts] are the server-decided values this answer may state (for example a price, a date or a time the
-     * caller looked up). When given, every number in the answer must be one of the numbers in them; when null,
-     * numbers are not cross-checked.
-     *
-     * Both sides are read by [FactNumbers]: the answer is NFKC-normalised first, so full-width, circled and other
-     * Unicode digits, Han numerals and Korean numerals (`오천 원`, `세 개`, `열 시`) are numbers too, and a fact
-     * such as `2026-12-24`, `19:00` or `1,000G` allows exactly the numbers it holds.
-     */
     fun check(
         answer: String,
-        facts: Set<String>? = null,
+        facts: List<Fact> = emptyList(),
     ): GuardVerdict {
-        val text = FactNumbers.normalize(answer)
-        val numbers = FactNumbers.values(text)
+        val issued = facts.associateBy(Fact::name)
+        require(issued.size == facts.size) { "fact names must be unique" }
+        val text = LiteralNumbers.normalize(answer)
+        val placeholders = PLACEHOLDER.findAll(text).toList()
+        val withoutPlaceholders = PLACEHOLDER.replace(text, " ")
         val violations = mutableSetOf<FlawViolation>()
-        if (stagedFact(text, numbers)) violations += FlawViolation.STAGED_FACT_ERROR
+        if (placeholders.any { it.groupValues[1] !in issued } || withoutPlaceholders.any { it == '{' || it == '}' }) {
+            violations += FlawViolation.UNKNOWN_PLACEHOLDER
+        }
+        val literal = LiteralNumbers.containsAny(answer, withoutPlaceholders)
+        if (literal) violations += FlawViolation.LITERAL_NUMBER
+        if (stagedFact(text, placeholders.isNotEmpty() || literal)) violations += FlawViolation.STAGED_FACT_ERROR
         if (DEFERRAL.any { it.containsMatchIn(text) }) violations += FlawViolation.DEFERRED_ANSWER
         if (FORGETTING.any { it.containsMatchIn(text) }) violations += FlawViolation.FORGOTTEN_PROMISE
-        if (facts != null) {
-            val allowed = facts.flatMap(FactNumbers::allowed).toSet()
-            if (numbers.any { it !in allowed }) violations += FlawViolation.UNVERIFIED_FACT
-        }
-        return GuardVerdict(violations)
+        if (violations.isNotEmpty()) return GuardVerdict(violations)
+        return GuardVerdict(emptySet(), PLACEHOLDER.replace(text) { issued.getValue(it.groupValues[1]).value.format() })
     }
 
     /**
-     * A correction anywhere in the answer, in an answer that states a fact anywhere. Answers are short, and a
-     * filler sentence between the fact and the correction ("마감은 내일이야. 잠깐만. 아차, 착각했어.") must not
-     * hide it.
+     * A correction anywhere in an answer that states a fact anywhere: through a placeholder, a written number, a
+     * fact keyword, or relative days as described below. Answers are short, and a filler sentence between the fact
+     * and the correction ("마감은 내일이야. 잠깐만. 아차, 착각했어.") must not hide it.
      *
      * Relative days (`오늘`, `내일`…) are everyday words, so one of them alone, before the correction, does not make
      * the answer a fact answer ("오늘 도서관은 동쪽이야. 아, 아니 서쪽!" is an allowed slip). Two of them, or one
@@ -71,15 +79,18 @@ class DialogueOutputGuard {
      */
     private fun stagedFact(
         text: String,
-        numbers: List<String>,
+        statesFact: Boolean,
     ): Boolean {
         val correction = CORRECTION.mapNotNull { it.find(text)?.range?.first }.minOrNull() ?: return false
-        if (numbers.isNotEmpty() || FACT.any { it.containsMatchIn(text) }) return true
+        if (statesFact || FACT.any { it.containsMatchIn(text) }) return true
         val days = RELATIVE_DAY.findAll(text).map { it.range.first }.toList()
         return days.size >= 2 || days.any { it >= correction }
     }
 
     private companion object {
+        /** A well-formed placeholder: `{{name}}` with a [Fact.NAME]. */
+        val PLACEHOLDER = Regex("\\{\\{([a-z][a-z_]{0,31})\\}\\}")
+
         /** Markers of correcting oneself mid-answer. */
         val CORRECTION =
             listOf(
@@ -97,18 +108,9 @@ class DialogueOutputGuard {
                 Regex("다시\\s*말(하|할|해|씀)|고쳐\\s*(말|줄|드릴)|바로잡|수정(할게|할께|할게요|합니다|해\\s*줄게)"),
             )
 
-        /**
-         * Dates and the server-decided domains (rules, rewards, verdicts, prices), besides the numbers [FactNumbers]
-         * reads. The numeral patterns here are looser on purpose: only an answer that also corrects itself is held.
-         * `이`, `일` and `사` are left out, being everyday words (`이번`, `일정`, `사장`).
-         */
+        /** Dates and the server-decided domains (rules, rewards, verdicts, prices), named in words. */
         val FACT =
             listOf(
-                Regex("[삼오육칠팔구십백천만억조]\\s*(원|개|번|명|시|분|초|일|월|년|등|위|회|점|장|살|세|주|달|골드)"),
-                Regex(
-                    "(하나|한|둘|두|셋|세|넷|네|다섯|여섯|일곱|여덟|아홉|열|스물|스무|서른|마흔|쉰|예순|일흔|여든|아흔)\\s*" +
-                        "(개|번|명|시|분|장|등|주|달|살|권|마리|회|점|배|가지|곳|사람)",
-                ),
                 Regex("[월화수목금토일]요일|날짜|기한|마감"),
                 Regex(
                     "규칙|규정|약관|보상|상금|포상|경품|배지|칭호|판결|판정|심판|배심|투표|당첨|순위|등수|점수|" +
