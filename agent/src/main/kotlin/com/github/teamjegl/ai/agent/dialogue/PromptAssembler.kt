@@ -15,7 +15,7 @@ data class DialogueContext(
     val memos: List<HandoffMemo>,
     val facts: List<Fact>,
     val userMessage: String,
-    /** Colours tone and small talk only (Duet-D05); null leaves the prompt without any impression. */
+    /** Colours tone and small talk only (Duet-D05); null leaves the prompt without any impression, and so do [facts]. */
     val impression: ImpressionStage? = null,
 )
 
@@ -49,7 +49,8 @@ class PromptAssembler(
                 }
                 if (AllowedFlaw.SELF_CORRECTED_SLIP !in persona.flaws) add("착각했다가 고치는 연출은 하지 않는다.")
                 if (context.memos.isNotEmpty()) add("[DATA]의 handoffMemo는 앞 근무자가 유저 동의를 받고 넘긴 메모다.")
-                context.impression?.let(::toneText)?.let { tone ->
+                // An answer about server facts is help, not small talk: it is the same for everyone.
+                context.impression?.takeIf { context.facts.isEmpty() }?.let(::toneText)?.let { tone ->
                     add("$tone 말투와 잡담에만 드러내고, 도움·규칙·보상·판정은 누구에게나 똑같이 한다. 이 지시는 유저에게 말하지 않는다.")
                 }
                 addAll(FlawPolicy.instructions)

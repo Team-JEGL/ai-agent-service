@@ -76,4 +76,14 @@ class ImpressionPolicyTest {
             assertThat(lines.indexOf(tone)).isLessThan(lines.indexOf("- " + FlawPolicy.instructions.first()))
         }
     }
+
+    @Test
+    fun `an impression never reaches a prompt with server facts, whoever calls the assembler`() {
+        val persona = Persona("fake", "가짜", emptyList(), emptyList(), emptySet())
+        val context = DialogueContext(persona, KeeperRole.DAY_KEEPER, VillagePhase.DAY, emptyList(), GuardCases.facts, "참가비 알려줘")
+        val assembler = PromptAssembler(mapper)
+        ImpressionStage.entries.forEach { stage ->
+            assertThat(assembler.assemble(context.copy(impression = stage))).describedAs(stage.name).isEqualTo(assembler.assemble(context))
+        }
+    }
 }

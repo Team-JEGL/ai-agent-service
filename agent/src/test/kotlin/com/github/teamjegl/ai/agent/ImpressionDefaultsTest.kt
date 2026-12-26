@@ -14,10 +14,16 @@ import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.test.web.server.LocalServerPort
 import org.springframework.context.annotation.Import
+import org.springframework.core.env.Environment
 import org.springframework.jdbc.core.simple.JdbcClient
+import org.springframework.scheduling.config.CronTask
+import org.springframework.scheduling.config.ScheduledTaskHolder
+import org.springframework.scheduling.support.SimpleTriggerContext
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
 import tools.jackson.databind.ObjectMapper
+import java.time.Clock
+import java.time.ZoneOffset
 
 /** The shipped configuration: AI impressions off (Q-14 undecided). */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
@@ -29,6 +35,8 @@ class ImpressionDefaultsTest
         private val impressions: ImpressionService,
         private val clock: TestClock,
         private val db: JdbcClient,
+        private val environment: Environment,
+        private val scheduled: ScheduledTaskHolder,
         mapper: ObjectMapper,
         @LocalServerPort port: Int,
     ) {
@@ -41,6 +49,15 @@ class ImpressionDefaultsTest
         fun `application yml keeps the feature off and matches the code defaults`() {
             assertThat(properties.impression.enabled).isFalse()
             assertThat(properties.impression).isEqualTo(ImpressionProperties())
+        }
+
+        @Test
+        fun `the batch is scheduled from batch-cron at ten past midnight on the village clock`() {
+            assertThat(environment.getProperty("ai.agent.impression.batch-cron")).isEqualTo("0 10 0 * * *")
+            val batch = scheduled.scheduledTasks.map { it.task }.single { "reflectFinishedDays" in it.toString() } as CronTask
+            assertThat(batch.expression).isEqualTo("0 10 0 * * *")
+            val noon = SimpleTriggerContext(Clock.fixed(kst("12:00"), ZoneOffset.UTC))
+            assertThat(batch.trigger.nextExecution(noon)).isEqualTo(kst("00:10", "2026-12-25"))
         }
 
         @Test

@@ -8,6 +8,7 @@ import org.assertj.core.api.Assertions.assertThat
 import org.springframework.boot.test.context.TestConfiguration
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Primary
+import org.springframework.test.context.DynamicPropertyRegistry
 import tools.jackson.databind.JsonNode
 import tools.jackson.databind.ObjectMapper
 import tools.jackson.databind.node.JsonNodeFactory
@@ -60,6 +61,15 @@ object InfoDeskFixtures {
             """.trimIndent(),
         )
         file.toString()
+    }
+
+    /** Injects both fake keepers and their personas. */
+    fun registerKeepers(registry: DynamicPropertyRegistry) {
+        registry.add("ai.agent.info-desk.personas-path") { personaFile }
+        registry.add("ai.agent.info-desk.keepers.DAY_KEEPER.agent-id") { dayAgent.toString() }
+        registry.add("ai.agent.info-desk.keepers.DAY_KEEPER.persona-key") { "fake-day" }
+        registry.add("ai.agent.info-desk.keepers.NIGHT_KEEPER.agent-id") { nightAgent.toString() }
+        registry.add("ai.agent.info-desk.keepers.NIGHT_KEEPER.persona-key") { "fake-night" }
     }
 
     /** KST wall time on [date] as a UTC instant. */
