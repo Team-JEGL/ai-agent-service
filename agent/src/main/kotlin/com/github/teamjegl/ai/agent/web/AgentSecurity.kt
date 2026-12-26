@@ -64,6 +64,16 @@ class AgentSecurity(
                         "/api/v1/ai/info-desk/handoff-consent",
                         "/api/v1/ai/info-desk/handoff-memos",
                     ).access(PlatformTokens.user(properties.security.infoDeskHandoffWriteScope))
+                // AI impressions of the signed-in user (Duet-D05): own view, opt-in and withdrawal only.
+                it
+                    .requestMatchers(HttpMethod.GET, "/api/v1/ai/impressions", "/api/v1/ai/impressions/consent")
+                    .access(PlatformTokens.user(properties.security.impressionReadScope))
+                it
+                    .requestMatchers(HttpMethod.PUT, "/api/v1/ai/impressions/consent")
+                    .access(PlatformTokens.user(properties.security.impressionWriteScope))
+                it
+                    .requestMatchers(HttpMethod.DELETE, "/api/v1/ai/impressions/consent")
+                    .access(PlatformTokens.user(properties.security.impressionWriteScope))
                 it.anyRequest().denyAll()
             }.build()
 

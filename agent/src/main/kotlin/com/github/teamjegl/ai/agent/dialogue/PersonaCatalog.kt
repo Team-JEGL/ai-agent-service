@@ -1,6 +1,7 @@
 package com.github.teamjegl.ai.agent.dialogue
 
 import com.github.teamjegl.ai.agent.AgentProperties
+import com.github.teamjegl.ai.agent.impression.ImpressionThresholds
 import org.springframework.stereotype.Component
 import tools.jackson.core.JacksonException
 import tools.jackson.databind.JsonNode
@@ -16,6 +17,8 @@ data class Persona(
     val verbalTics: List<String>,
     val moods: List<String>,
     val flaws: Set<AllowedFlaw>,
+    /** How fast this AI warms to a user (Duet-D05); null uses `ai.agent.impression.thresholds`. */
+    val impressionThresholds: ImpressionThresholds? = null,
 )
 
 class PersonaFileInvalid(
@@ -52,7 +55,8 @@ class PersonaCatalog(
         private const val MAX_NAME = 40
         private const val MAX_PHRASES = 10
         private const val MAX_PHRASE = 40
-        private val FIELDS = setOf("key", "displayName", "verbalTics", "moods", "flaws")
+        private val FIELDS = setOf("key", "displayName", "verbalTics", "moods", "flaws", "impressionThresholds")
+        private val THRESHOLD_FIELDS = setOf("distantAt", "familiarAt", "closeAt")
 
         private fun read(
             mapper: JsonMapper,
@@ -103,7 +107,24 @@ class PersonaCatalog(
                 verbalTics = phrases(node.get("verbalTics"), label, "verbalTics"),
                 moods = phrases(node.get("moods"), label, "moods"),
                 flaws = phrases(node.get("flaws"), label, "flaws").map { flaw(it, label) }.toSet(),
+                impressionThresholds = thresholds(node.get("impressionThresholds"), label),
             )
+        }
+
+        /** All three thresholds or none; the values are private and stay out of the message. */
+        private fun thresholds(
+            node: JsonNode?,
+            label: String,
+        ): ImpressionThresholds? {
+            if (node == null || node.isNull) return null
+            val invalid = PersonaFileInvalid("persona $label: invalid impressionThresholds")
+            if (!node.isObject || node.propertyNames().toSet() != THRESHOLD_FIELDS) throw invalid
+            if (THRESHOLD_FIELDS.any { !node.get(it).isInt }) throw invalid
+            return try {
+                ImpressionThresholds(node.get("distantAt").asInt(), node.get("familiarAt").asInt(), node.get("closeAt").asInt())
+            } catch (_: IllegalArgumentException) {
+                throw invalid
+            }
         }
 
         private fun flaw(

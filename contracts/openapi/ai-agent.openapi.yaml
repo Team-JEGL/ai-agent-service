@@ -13,10 +13,13 @@ info:
     준비해야 한다. 준비 전 등록은 409 `AI_USER_NOT_PROVISIONED`이다.
     안내소(Duet-D75) 경로는 BFF가 전달하는 사용자 토큰만 받으며 호출자 자신(`sub`)의 데이터만 다룬다:
     조회는 `ai.info-desk:read`, 인수인계 동의 변경·삭제는 `ai.info-desk.handoff:write`가 필요하다.
+    AI 인상(Duet-D05) 경로도 호출자 자신의 데이터만 다룬다: 조회는 `ai.impression:read`, 동의·철회는 `ai.impression:write`다.
     오류는 공통 Problem(application/problem+json)이다.
   x-pending-decision:
     - AMC-U2 큐·제어 연동
     - 'Q-14: 인수인계 메모 보존 기간. 확정 전까지 기능 OFF(`AI_HANDOFF_MEMO_DISABLED`)'
+    - 'Q-14: AI 인상 보존 기간(D-V41-119). 확정 전까지 기능 OFF(`AI_IMPRESSION_DISABLED`)'
+    - 'AI 인상 사용자 scope(`ai.impression:read`, `ai.impression:write`)의 auth-service 등록과 web-bff 중계(DL-BF01)'
     - 'DL-A01: 안내소 사용자 scope(`ai.info-desk:read`, `ai.info-desk.handoff:write`)의 auth-service 등록과 web-bff 중계(DL-BF01)'
 servers:
   - url: https://ai-agent.platform.invalid
@@ -285,6 +288,42 @@ paths:
         '204': { description: 삭제됨(없어도 204) }
         '401': { $ref: '#/components/responses/Problem' }
         '403': { $ref: '#/components/responses/Problem' }
+  /api/v1/ai/impressions:
+    get:
+      operationId: listMyAiImpressions
+      summary: AI들이 나를 보는 인상 단계(`ai.impression:read`, 기능 OFF여도 동작)
+      description: 본인에게만 단계 단어로 보여 준다(Duet-D05). 숫자는 공개하지 않는다. 아직 인상이 없는 AI는 목록에 없다.
+      responses:
+        '200':
+          description: 내 인상 단계
+          content: { application/json: { schema: { $ref: '#/components/schemas/AiImpressionList' } } }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+  /api/v1/ai/impressions/consent:
+    get:
+      operationId: getMyAiImpressionConsent
+      summary: 내 AI 인상 동의 조회(`ai.impression:read`)
+      responses:
+        '200': { $ref: '#/components/responses/AiImpressionConsent' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+    put:
+      operationId: putMyAiImpressionConsent
+      summary: AI 인상 옵트인(`ai.impression:write`). 본문 없음, 멱등(최초 동의 시각 유지)
+      responses:
+        '200': { $ref: '#/components/responses/AiImpressionConsent' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409':
+          description: AI_IMPRESSION_DISABLED(기능 OFF)
+          content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
+    delete:
+      operationId: deleteMyAiImpressionConsent
+      summary: 동의 철회. 동의·인상·미반영 집계를 모두 즉시 삭제(멱등, 기능 OFF여도 동작)
+      responses:
+        '204': { description: 삭제됨(없어도 204) }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
 components:
   parameters:
     AgentId:
@@ -307,6 +346,9 @@ components:
     HandoffConsent:
       description: 내 인수인계 동의
       content: { application/json: { schema: { $ref: '#/components/schemas/HandoffConsent' } } }
+    AiImpressionConsent:
+      description: 내 AI 인상 동의
+      content: { application/json: { schema: { $ref: '#/components/schemas/AiImpressionConsent' } } }
     Problem:
       description: 공통 Problem
       content: { application/problem+json: { schema: { $ref: '#/components/schemas/Problem' } } }
@@ -542,6 +584,30 @@ components:
               expiresAt:
                 $ref: '#/components/schemas/Instant'
                 description: 넘겨받는 근무가 끝나는 시각. 지나면 행을 물리 삭제한다
+    AiImpressionConsent:
+      type: object
+      additionalProperties: false
+      required: [featureEnabled, consented, consentedAt]
+      properties:
+        featureEnabled: { type: boolean, description: 'AI 인상 기능 ON 여부(Q-14 확정 전 기본 OFF)' }
+        consented: { type: boolean }
+        consentedAt: { oneOf: [ { $ref: '#/components/schemas/Instant' }, { type: 'null' } ] }
+    AiImpressionList:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [aiUserId, stage, stageLabel, updatedAt]
+            properties:
+              aiUserId: { $ref: '#/components/schemas/Uuid7' }
+              stage: { type: string, enum: [DISTANT, NEUTRAL, FAMILIAR, CLOSE] }
+              stageLabel: { type: string, enum: [거리 둠, 보통, 아는 사이, 친한 사이] }
+              updatedAt: { $ref: '#/components/schemas/Instant' }
     Problem:
       type: object
       required: [type, title, status, instance, code, traceId]

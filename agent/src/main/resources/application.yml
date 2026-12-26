@@ -51,6 +51,9 @@ ai:
       # Info desk user scopes (Duet-D75). Registration in auth-service follows with DL-A01.
       info-desk-read-scope: ai.info-desk:read
       info-desk-handoff-write-scope: ai.info-desk.handoff:write
+      # Impression user scopes (Duet-D05). Not registered in auth-service yet: no token can carry them.
+      impression-read-scope: ai.impression:read
+      impression-write-scope: ai.impression:write
     # Outbound SAS client (private_key_jwt + client_credentials). Without a JWK every outbound call fails closed.
     service-client:
       client-id: svc-ai-agent
@@ -115,3 +118,18 @@ ai:
         enabled: false
         max-content-length: 200
         purge-batch-size: 500
+    # AI impressions of users who opted in (Duet-D05, DL-AI02). Every number is a lab hypothesis.
+    impression:
+      # Off until the retention period (Q-14, D-V41-119) is decided. Reads and withdrawal keep working while off.
+      enabled: false
+      # Once a day on the village clock (info-desk.zone), after the day has ended.
+      batch-cron: "0 10 0 * * *"
+      batch-size: 200
+      talked-weight: 1
+      unfriendly-weight: -3
+      max-daily-change: 1
+      # Defaults; a persona may set its own impressionThresholds in the private persona file.
+      thresholds:
+        distant-at: -4
+        familiar-at: 3
+        close-at: 7
