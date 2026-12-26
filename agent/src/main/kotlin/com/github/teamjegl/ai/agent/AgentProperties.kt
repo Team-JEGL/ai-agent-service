@@ -1,5 +1,6 @@
 package com.github.teamjegl.ai.agent
 
+import com.github.teamjegl.ai.agent.impression.ImpressionProperties
 import com.github.teamjegl.ai.agent.infodesk.InfoDeskProperties
 import com.github.teamjegl.ai.shared.ServiceClientProperties
 import org.springframework.boot.context.properties.ConfigurationProperties
@@ -14,6 +15,7 @@ data class AgentProperties(
     val serviceClient: ServiceClientProperties = DEFAULT_SERVICE_CLIENT,
     val provisioning: Provisioning = Provisioning(),
     val infoDesk: InfoDeskProperties = InfoDeskProperties(),
+    val impression: ImpressionProperties = ImpressionProperties(),
 ) {
     /** SAS verification values. Audience, scopes and callers follow the auth-service registration (D-V41-42·43). */
     data class Security(
@@ -27,6 +29,8 @@ data class AgentProperties(
         val permitCallers: Set<String> = setOf("svc-ai-gateway"),
         val infoDeskReadScope: String = "ai.info-desk:read",
         val infoDeskHandoffWriteScope: String = "ai.info-desk.handoff:write",
+        val impressionReadScope: String = "ai.impression:read",
+        val impressionWriteScope: String = "ai.impression:write",
     )
 
     data class Task(

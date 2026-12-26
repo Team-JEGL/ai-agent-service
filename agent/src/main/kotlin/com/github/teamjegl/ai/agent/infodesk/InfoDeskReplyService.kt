@@ -10,6 +10,8 @@ import com.github.teamjegl.ai.agent.dialogue.PromptAssembler
 import com.github.teamjegl.ai.agent.gateway.GatewayInferenceClient
 import com.github.teamjegl.ai.agent.gateway.InferenceCall
 import com.github.teamjegl.ai.agent.gateway.InferenceResult
+import com.github.teamjegl.ai.agent.impression.ImpressionService
+import com.github.teamjegl.ai.agent.impression.ImpressionSignal
 import com.github.teamjegl.ai.agent.task.TaskService
 import com.github.teamjegl.ai.shared.FieldError
 import com.github.teamjegl.ai.shared.ProblemException
@@ -68,6 +70,7 @@ class InfoDeskReplyService(
     private val villageClock: VillageClock,
     private val personas: PersonaCatalog,
     private val memos: HandoffMemoService,
+    private val impressions: ImpressionService,
     private val tasks: TaskService,
     private val assembler: PromptAssembler,
     private val guard: DialogueOutputGuard,
@@ -95,8 +98,10 @@ class InfoDeskReplyService(
         val shift = villageClock.shiftAt(now)
         val keeper = settings.keepers[shift.role] ?: throw unstaffed()
         val persona = personas.find(keeper.personaKey) ?: throw unstaffed()
-        val context =
-            DialogueContext(persona, shift.role, shift.phase.phase, memos.deliver(userId, keeper.agentId, now), facts, message)
+        // An answer about server facts is help, not small talk: it gets no impression, so it is the same for everyone.
+        val impression = if (facts.isEmpty()) impressions.toneStage(userId, keeper.agentId) else null
+        val memo = memos.deliver(userId, keeper.agentId, now)
+        val context = DialogueContext(persona, shift.role, shift.phase.phase, memo, facts, message, impression)
         val input = assembler.assemble(context)
         if (input.length > MAX_INPUT) {
             throw ProblemException(400, Problems.VALIDATION_FAILED, listOf(FieldError("/message", "TOO_LONG")))
@@ -107,6 +112,7 @@ class InfoDeskReplyService(
         val verdict = guard.check(result.output, facts)
         val text = verdict.text
         return if (text != null) {
+            impressions.record(userId, keeper.agentId, ImpressionSignal.TALKED)
             InfoDeskReply.Answered(shift.role, shift.phase.phase, text)
         } else {
             InfoDeskReply.Held(shift.role, shift.phase.phase, verdict.violations)
