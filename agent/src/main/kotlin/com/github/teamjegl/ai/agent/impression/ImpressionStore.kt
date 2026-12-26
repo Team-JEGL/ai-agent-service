@@ -56,17 +56,25 @@ class ImpressionStore(
             .optional()
             .orElse(null)
 
-    /** Keeps the first consent time when the user already agreed. */
+    /**
+     * Returns the consent time, which stays the first one when the user already agreed. The no-op update locks the
+     * existing row, so a concurrent withdrawal cannot delete it before this transaction commits.
+     */
     fun saveConsent(
         userId: UUID,
         at: Instant,
-    ) {
+    ): Instant =
         jdbc
-            .sql("INSERT INTO ai_impression_consent (user_id, consented_at) VALUES (:user, :at) ON CONFLICT (user_id) DO NOTHING")
-            .param("user", userId)
+            .sql(
+                """
+                INSERT INTO ai_impression_consent (user_id, consented_at) VALUES (:user, :at)
+                ON CONFLICT (user_id) DO UPDATE SET consented_at = ai_impression_consent.consented_at
+                RETURNING consented_at
+                """.trimIndent(),
+            ).param("user", userId)
             .param("at", at.atOffset(ZoneOffset.UTC))
-            .update()
-    }
+            .query { row, _ -> row.getTimestamp("consented_at").toInstant() }
+            .single()
 
     /** Deletes the consent and, through the foreign keys, every impression and pending signal of the user. */
     fun deleteConsent(userId: UUID) {

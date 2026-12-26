@@ -49,9 +49,7 @@ class ImpressionService(
     @Transactional
     fun agree(userId: UUID): Instant {
         if (!enabled) throw ProblemException(409, "AI_IMPRESSION_DISABLED")
-        val now = clock.instant()
-        store.saveConsent(userId, now)
-        return store.consentedAt(userId) ?: now
+        return store.saveConsent(userId, clock.instant())
     }
 
     /** Opts the user out and deletes every impression and pending signal immediately. Idempotent. */
@@ -62,15 +60,17 @@ class ImpressionService(
     fun viewsOf(userId: UUID): List<ImpressionView> = store.impressions(userId).map { ImpressionView(it.aiUserId, stage(it), it.updatedAt) }
 
     /** Counts [signal] for the next daily batch. Does nothing while the feature is off or without consent. */
-    @Transactional
     fun record(
         userId: UUID,
         agentId: UUID,
         signal: ImpressionSignal,
     ) {
-        // The lock keeps a concurrent withdrawal from racing the insert.
-        if (!enabled || store.consentedAt(userId, lock = true) == null) return
-        store.addSignal(userId, agentId, today(), signal)
+        // Checked before the transaction opens: while off, an answer costs no database access here.
+        if (!enabled) return
+        transactions.executeWithoutResult {
+            // The lock keeps a concurrent withdrawal from racing the insert.
+            if (store.consentedAt(userId, lock = true) != null) store.addSignal(userId, agentId, today(), signal)
+        }
     }
 
     /** The stage that may colour [agentId]'s tone towards the user, or null when there is none to use. */

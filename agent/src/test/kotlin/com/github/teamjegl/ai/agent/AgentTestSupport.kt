@@ -50,6 +50,8 @@ object AgentTestProperties {
         registry.add("spring.datasource.url") { accounts.url }
         registry.add("spring.datasource.username") { accounts.appUser }
         registry.add("spring.datasource.password") { accounts.appPassword }
+        // Cached test contexts share one PostgreSQL: a full idle pool in each would use up its connection slots.
+        registry.add("spring.datasource.hikari.minimum-idle") { 1 }
         registry.add("spring.flyway.user") { accounts.migratorUser }
         registry.add("spring.flyway.password") { accounts.migratorPassword }
         registry.add("ai.agent.security.issuer", TestIssuer::issuer)
