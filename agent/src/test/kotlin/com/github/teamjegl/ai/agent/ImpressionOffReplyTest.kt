@@ -76,7 +76,7 @@ class ImpressionOffReplyTest
             InfoDeskFixtures.ensureKeepers()
             clock.now = kst("12:00")
             desk.reply(user, "안녕하세요")
-            val plain = model.calls.last().input
+            val plain = model.calls.last().systemInstruction
             listOf(
                 "INSERT INTO ai_impression_consent VALUES (:user, now())",
                 "INSERT INTO ai_impression VALUES (:user, '$dayAgent', 7, now())",
@@ -84,7 +84,7 @@ class ImpressionOffReplyTest
             ).forEach { db.sql(it).param("user", user).update() }
 
             assertThat(desk.reply(user, "안녕하세요")).isInstanceOf(InfoDeskReply.Answered::class.java)
-            assertThat(model.calls.last().input).isEqualTo(plain)
+            assertThat(model.calls.last().systemInstruction).isEqualTo(plain)
             assertThat(number("SELECT sum(occurrences) FROM ai_impression_signal WHERE user_id = :user")).isEqualTo(1)
             assertThat(number("SELECT sum(score) FROM ai_impression WHERE user_id = :user")).isEqualTo(7)
         }

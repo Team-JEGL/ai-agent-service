@@ -16,23 +16,33 @@ data class InferenceRequest(
     val featureKey: String,
     val modelId: String,
     val input: String,
+    val systemInstruction: String? = null,
+    val userContext: String? = null,
 ) {
     /** Stable hash of the semantic body. Formatting or key order changes keep the same hash. */
     fun hash(): String {
         val digest = MessageDigest.getInstance("SHA-256")
-        listOf(taskId.toString(), featureKey, modelId, input).forEach {
-            digest.update(it.length.toString().toByteArray())
-            digest.update(':'.code.toByte())
-            digest.update(it.toByteArray(Charsets.UTF_8))
-        }
+        listOf(taskId.toString(), featureKey, modelId, input)
+            .plus(
+                listOfNotNull(
+                    systemInstruction?.let {
+                        "system:$it"
+                    },
+                    userContext?.let { "context:$it" },
+                ),
+            ).forEach {
+                digest.update(it.length.toString().toByteArray())
+                digest.update(':'.code.toByte())
+                digest.update(it.toByteArray(Charsets.UTF_8))
+            }
         return HexFormat.of().formatHex(digest.digest())
     }
 
     companion object {
         private val featurePattern = Regex("^[a-z][a-z0-9]*([.-][a-z0-9]+)*$")
-        private val fields = setOf("taskId", "featureKey", "modelId", "input")
+        private val fields = setOf("taskId", "featureKey", "modelId", "input", "systemInstruction", "userContext")
         private const val MAX_FEATURE = 64
-        private const val MAX_INPUT = 4096
+        private const val MAX_INPUT = 8000
 
         /** Validates [body] and reports every violation with a JSON Pointer. Never echoes input values. */
         fun parse(body: JsonNode?): InferenceRequest {
@@ -44,12 +54,21 @@ data class InferenceRequest(
             val taskId = taskId(body, errors)
             val featureKey = featureKey(body, errors)
             val modelId = modelId(body, errors)
-            val input = input(body, errors)
+            val input = input(body, errors, "input")
+            val system = body.get("systemInstruction")?.let { input(body, errors, "systemInstruction") }
+            val context = body.get("userContext")?.let { input(body, errors, "userContext") }
             val complete = listOf(taskId, featureKey, modelId, input).all { it != null }
             if (errors.isNotEmpty() || !complete) {
                 throw ProblemException(400, Problems.VALIDATION_FAILED, errors.distinct())
             }
-            return InferenceRequest(requireNotNull(taskId), requireNotNull(featureKey), requireNotNull(modelId), requireNotNull(input))
+            return InferenceRequest(
+                requireNotNull(taskId),
+                requireNotNull(featureKey),
+                requireNotNull(modelId),
+                requireNotNull(input),
+                system,
+                context,
+            )
         }
 
         private fun taskId(
@@ -75,11 +94,12 @@ data class InferenceRequest(
         private fun input(
             body: JsonNode,
             errors: MutableList<FieldError>,
+            field: String,
         ): String? =
-            text(body, "input", errors)?.let { raw ->
+            text(body, field, errors)?.let { raw ->
                 val length = raw.codePointCount(0, raw.length)
                 raw.takeIf { length in 1..MAX_INPUT }
-                    ?: null.also { errors += FieldError("/input", if (length == 0) "TOO_SHORT" else "TOO_LONG") }
+                    ?: null.also { errors += FieldError("/$field", if (length == 0) "TOO_SHORT" else "TOO_LONG") }
             }
 
         private fun text(

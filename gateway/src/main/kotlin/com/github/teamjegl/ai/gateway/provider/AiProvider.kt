@@ -16,6 +16,8 @@ data class ProviderRequest(
     val input: String,
     val maxOutputTokens: Int,
     val deadline: Instant,
+    val systemInstruction: String? = null,
+    val userContext: String? = null,
 )
 
 /** The provider result. Failures are normalized; they never carry provider messages or input text. */

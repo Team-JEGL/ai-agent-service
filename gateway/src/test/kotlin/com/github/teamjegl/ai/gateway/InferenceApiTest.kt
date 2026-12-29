@@ -291,11 +291,11 @@ class InferenceApiTest
             assertThat(json(badModel)["errors"][0]["pointer"].asString()).isEqualTo("/modelId")
             assertThat(json(badModel)["errors"][0]["code"].asString()).isEqualTo("UNSUPPORTED_VALUE")
 
-            val secret = "x".repeat(4097)
+            val secret = "x".repeat(8001)
             val tooLong = call(body(task, input = secret))
             assertThat(errors(tooLong)).containsExactly("/input:TOO_LONG")
             assertThat(tooLong.body()).doesNotContain("xxxx")
-            assertThat(call(body(task, input = "가".repeat(4096))).statusCode()).isEqualTo(200)
+            assertThat(call(body(task, input = "가".repeat(8000))).statusCode()).isEqualTo(200)
 
             val wrong =
                 call("""{"taskId":"nope","featureKey":"Bad Key","modelId":1,"input":"","extra":true}""")

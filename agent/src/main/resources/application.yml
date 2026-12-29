@@ -112,7 +112,7 @@ ai:
       personas-path: ${AI_AGENT_PERSONAS_PATH:}
       # Mock only (D-V41-21).
       model-id: mock:fixture-v1
-      max-message-length: 1000
+      max-message-length: 8000
       handoff-memo:
         # Off until the retention period (Q-14) is decided. Reads and deletions keep working while off.
         enabled: false

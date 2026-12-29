@@ -161,11 +161,11 @@ class ImpressionApiTest
             impressions.agree(user)
             score(user, dayAgent, 7)
             desk.reply(user, "안녕하세요")
-            assertThat(model.calls.last().input).contains("친한 사이처럼")
+            assertThat(model.calls.last().systemInstruction).contains("친한 사이처럼")
             desk.reply(user, "참가비 알려줘", GuardCases.facts)
-            assertThat(model.calls.last().input).doesNotContain("친한 사이처럼")
+            assertThat(model.calls.last().systemInstruction).doesNotContain("친한 사이처럼")
             desk.reply(ids.next(), "안녕하세요")
-            assertThat(model.calls.last().input).doesNotContain("친한 사이처럼")
+            assertThat(model.calls.last().systemInstruction).doesNotContain("친한 사이처럼")
         }
 
         @Test
