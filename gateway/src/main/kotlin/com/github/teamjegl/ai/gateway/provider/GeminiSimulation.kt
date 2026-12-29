@@ -1,5 +1,6 @@
 package com.github.teamjegl.ai.gateway.provider
 
+import org.slf4j.LoggerFactory
 import java.math.BigDecimal
 import java.time.Clock
 import java.time.Instant
@@ -34,9 +35,9 @@ internal data class TokenPrices(
     }
 
     fun estimate(usage: TokenUsage): BigDecimal {
-        require(usage.inputTokens >= 0 && usage.outputTokens >= 0)
+        require(usage.inputTokens >= 0 && usage.outputTokens >= 0 && usage.reasoningTokens >= 0)
         val input = inputUsdPerMillion * usage.inputTokens.toBigDecimal()
-        val output = outputUsdPerMillion * usage.outputTokens.toBigDecimal()
+        val output = outputUsdPerMillion * (usage.outputTokens.toBigDecimal() + usage.reasoningTokens.toBigDecimal())
         return (input + output).movePointLeft(PER_MILLION_SCALE)
     }
 }
@@ -76,6 +77,12 @@ internal class GeminiSimulation(
     private val approvedFallback: String,
     private val alert: (BudgetAlert) -> Unit,
 ) {
+    private val log = LoggerFactory.getLogger(javaClass)
+
+    @Volatile
+    var alertFailureCount = 0L
+        private set
+
     private val kst = ZoneId.of("Asia/Seoul")
     private var day = clock.instant().atZone(kst).toLocalDate()
     private var calls = 0
@@ -129,9 +136,9 @@ internal class GeminiSimulation(
         var charge = reservation.amount
         try {
             val response = fixture(reservation.model, request)
-            val actual = reservation.prices.estimate(response.usage)
-            require(actual <= reservation.amount) { "Fixture exceeded its declared cost bound" }
-            charge = actual
+            // A broken fixture bound must not hide known usage from the finally block.
+            charge = reservation.prices.estimate(response.usage)
+            require(charge <= reservation.amount) { "Fixture exceeded its declared cost bound" }
             return reservation.model to response
         } finally {
             settle(reservation, charge)
@@ -173,9 +180,28 @@ internal class GeminiSimulation(
         val account = reservation.budget
         val before = account.spent
         account.reserved -= reservation.amount
-        account.spent += charge
-        if (before < WARNING && account.spent >= WARNING) alert(BudgetAlert(account.month, WARNING_PERCENT))
-        if (before < CAP && account.spent >= CAP) alert(BudgetAlert(account.month, 100))
+        val after = before + charge
+        account.spent = after
+        if (before < WARNING && after >= WARNING) deliver(BudgetAlert(account.month, WARNING_PERCENT))
+        if (before < CAP && after >= CAP) deliver(BudgetAlert(account.month, 100))
+    }
+
+    // Each threshold is independent. Do not log callback messages or mask the inference outcome.
+    @Suppress("TooGenericExceptionCaught")
+    private fun deliver(event: BudgetAlert) {
+        try {
+            alert(event)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            recordFailure(event)
+        } catch (_: Exception) {
+            recordFailure(event)
+        }
+    }
+
+    private fun recordFailure(event: BudgetAlert) {
+        alertFailureCount++
+        log.warn("Simulation budget notification failed month={} percent={}", event.month, event.percent)
     }
 
     private companion object {
