@@ -2,6 +2,7 @@ package com.github.teamjegl.ai.gateway.provider
 
 import java.math.BigDecimal
 import java.time.Clock
+import java.time.Instant
 import java.time.YearMonth
 import java.time.ZoneId
 
@@ -65,8 +66,9 @@ internal sealed interface SimulationResult {
 
 /**
  * Explicitly constructed offline only. One shared instance per simulation, across all purposes.
- * Fixture usage is known before dispatch, so the synchronized admission can charge exact costs
- * (including failed attempts) without holding a lock over any I/O. No Spring or provider registration.
+ * Reserve a trusted per-attempt upper bound before running the fixture outside the lock.
+ * Failed attempts consume a daily slot and their reported usage. Unknown usage costs the full reservation.
+ * No Spring or provider registration.
  */
 internal class GeminiSimulation(
     private val clock: Clock,
@@ -77,7 +79,21 @@ internal class GeminiSimulation(
     private val kst = ZoneId.of("Asia/Seoul")
     private var day = clock.instant().atZone(kst).toLocalDate()
     private var calls = 0
-    private var spent = BigDecimal.ZERO
+    private var budget = Budget(YearMonth.from(day))
+
+    private class Budget(
+        val month: YearMonth,
+    ) {
+        var spent = BigDecimal.ZERO
+        var reserved = BigDecimal.ZERO
+    }
+
+    private data class Reservation(
+        val budget: Budget,
+        val model: GeminiModel,
+        val prices: TokenPrices,
+        val amount: BigDecimal,
+    )
 
     init {
         require(approvedFallback.isNotBlank() && prices.keys.containsAll(GeminiModel.entries))
@@ -87,14 +103,15 @@ internal class GeminiSimulation(
         purpose: Purpose,
         request: ProviderRequest,
         previousAiReplies: Int,
+        maxUsagePerAttempt: TokenUsage,
         fixture: (GeminiModel, ProviderRequest) -> Fixture,
     ): SimulationResult {
         require(previousAiReplies >= 0)
         if (previousAiReplies >= 2) return SimulationResult.Blocked
-        val first = admit(purpose, request, fixture) ?: return SimulationResult.Blocked
+        val first = attempt(purpose, request, maxUsagePerAttempt, fixture) ?: return SimulationResult.Blocked
         val (model, response) =
             if (first.second.failure in retryable) {
-                admit(purpose, request, fixture) ?: first
+                attempt(purpose, request, maxUsagePerAttempt, fixture) ?: first
             } else {
                 first
             }
@@ -102,31 +119,63 @@ internal class GeminiSimulation(
         return SimulationResult.Reply(if (failed) approvedFallback else response.output, model, failed)
     }
 
-    @Synchronized
-    private fun admit(
+    private fun attempt(
         purpose: Purpose,
         request: ProviderRequest,
+        maxUsage: TokenUsage,
         fixture: (GeminiModel, ProviderRequest) -> Fixture,
     ): Pair<GeminiModel, Fixture>? {
-        val now = clock.instant().atZone(kst)
-        val month = YearMonth.from(now)
-        if (month != YearMonth.from(day)) spent = BigDecimal.ZERO
-        if (day != now.toLocalDate()) {
-            day = now.toLocalDate()
+        val reservation = reserve(purpose, request.deadline, maxUsage) ?: return null
+        var charge = reservation.amount
+        try {
+            val response = fixture(reservation.model, request)
+            val actual = reservation.prices.estimate(response.usage)
+            require(actual <= reservation.amount) { "Fixture exceeded its declared cost bound" }
+            charge = actual
+            return reservation.model to response
+        } finally {
+            settle(reservation, charge)
+        }
+    }
+
+    @Synchronized
+    private fun reserve(
+        purpose: Purpose,
+        deadline: Instant,
+        maxUsage: TokenUsage,
+    ): Reservation? {
+        val now = clock.instant()
+        val today = now.atZone(kst).toLocalDate()
+        if (today < day || !now.isBefore(deadline)) return null
+        if (today > day) {
+            day = today
             calls = 0
+            val month = YearMonth.from(day)
+            if (month > budget.month) budget = Budget(month)
         }
         val limit = if (purpose == Purpose.INFO_DESK) DAILY else GENERAL
-        if (calls >= limit || spent >= CAP || !now.toInstant().isBefore(request.deadline)) return null
-        val model = if (purpose == Purpose.RECORD_REACTION && spent >= WARNING) GeminiModel.FLASH_LITE_3_5 else purpose.model
-        val response = fixture(model, request)
-        val next = spent + prices.getValue(model).estimate(response.usage)
-        if (next > CAP) return null
-        val before = spent
+        val model = if (purpose == Purpose.RECORD_REACTION && budget.spent >= WARNING) GeminiModel.FLASH_LITE_3_5 else purpose.model
+        val rates = prices.getValue(model)
+        val amount = rates.estimate(maxUsage)
+        val committed = budget.spent + budget.reserved
+        if (calls >= limit || committed >= CAP || committed + amount > CAP) return null
         calls++
-        spent = next
-        if (before < WARNING && next >= WARNING) alert(BudgetAlert(month, WARNING_PERCENT))
-        if (next >= CAP) alert(BudgetAlert(month, 100))
-        return model to response
+        budget.reserved += amount
+        return Reservation(budget, model, rates, amount)
+    }
+
+    // A late completion belongs to the month that admitted it, even across a KST rollover.
+    @Synchronized
+    private fun settle(
+        reservation: Reservation,
+        charge: BigDecimal,
+    ) {
+        val account = reservation.budget
+        val before = account.spent
+        account.reserved -= reservation.amount
+        account.spent += charge
+        if (before < WARNING && account.spent >= WARNING) alert(BudgetAlert(account.month, WARNING_PERCENT))
+        if (before < CAP && account.spent >= CAP) alert(BudgetAlert(account.month, 100))
     }
 
     private companion object {
