@@ -14,7 +14,7 @@ Team-JEGL의 AI Agent와 AI Gateway 저장소입니다. Kotlin, Spring Boot, Pos
 
 `POST /api/v1/internal/ai/inferences`(`createAiInference`)는 `ai.inference:invoke` scope를 가진 서비스 토큰만 받습니다. 처리 순서는 다음과 같습니다.
 
-1. 입력 검증. 실패하면 400이며 저장하지 않습니다.
+1. 필수 입력 `input`과 선택 필드 `systemInstruction`, `userContext`를 각각 검증합니다. 각 필드는 제공 시 유니코드 코드포인트 기준 1~8,000자입니다. 검증에 실패하면 400을 반환하고 저장하지 않습니다.
 2. Agent 모듈에 작업의 실행 허가를 확인합니다. 거부되면 403, 확인할 수 없으면 503입니다. 둘 다 저장하지 않습니다.
 3. 멱등키를 확인합니다. 키는 호출 서비스와 operation에 귀속되며 24시간(D-C09) 보존합니다. 같은 본문은 최초 확정 응답을 그대로 재현하고, 본문이 다르면 422, 실행 중이면 409 `IDEMPOTENCY_REQUEST_IN_PROGRESS`입니다.
 4. 호출 한도를 적용합니다. 에이전트당 동시 실행 1과 분당 호출 수(에이전트·호출 서비스·기능)는 설정값입니다. 초과하면 429 `RATE_LIMITED`와 `Retry-After`를 반환합니다.
@@ -157,7 +157,7 @@ Duet-D04·D75와 AMC §2를 따릅니다. 아래 수치는 모두 랩 가설값�
 ### 대화 속 흠 정책 (Duet-D04)
 
 - 허용: 말버릇, 기분, 같은 답변 안에서 바로 고치는 착각. 캐릭터 파일의 `flaws`에는 `VERBAL_TIC`, `MOOD`, `SELF_CORRECTED_SLIP`만 쓸 수 있습니다. 금지된 흠(`STAGED_FACT_ERROR`, `DEFERRED_ANSWER`, `FORGOTTEN_PROMISE`)이나 모르는 값이 있으면 기동에 실패하며, 오류 메시지에는 캐릭터 키와 규칙만 남깁니다.
-- 프롬프트(`PromptAssembler`): 서버가 역할·캐릭터·흠 정책을 조립합니다. 사용자에게서 온 내용(메시지, 인수인계 메모)은 JSON으로 인코딩한 데이터 구역에 넣어 지시로 읽히지 않게 합니다.
+- 안내소의 `PromptAssembler`는 서버가 만든 역할·캐릭터·흠 정책과 사실 자리표시자를 `systemInstruction`에 넣습니다. 사용자 메시지 원문은 `input`으로, JSON으로 인코딩한 인수인계 메모는 `userContext`로 분리해 보냅니다. 두 필드의 내용은 사용자 데이터로 취급합니다.
 
 #### 사실은 자리표시자로만 (2026-12-25 결정)
 

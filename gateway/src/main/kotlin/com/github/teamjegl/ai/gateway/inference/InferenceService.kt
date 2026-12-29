@@ -261,7 +261,15 @@ class InferenceService(
         val deadline = effectiveDeadline(started, fresh)
         if (!launchNow.isBefore(deadline)) return WorkerOutcome.DeadlineBeforeProvider
         if (!state.compareAndSet(CallState.QUEUED, CallState.RUNNING)) return WorkerOutcome.CancelledBeforeStart
-        val providerRequest = ProviderRequest(request.modelId, request.input, properties.inference.maxOutputTokens, deadline)
+        val providerRequest =
+            ProviderRequest(
+                request.modelId,
+                request.input,
+                properties.inference.maxOutputTokens,
+                deadline,
+                request.systemInstruction,
+                request.userContext,
+            )
         return WorkerOutcome.Completed(provider.infer(providerRequest), fresh)
     }
 

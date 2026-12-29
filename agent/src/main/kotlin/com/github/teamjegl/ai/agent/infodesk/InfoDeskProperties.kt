@@ -44,6 +44,9 @@ data class InfoDeskProperties(
         require(maxMessageLength > 0)
     }
 
+    fun accepts(message: String): Boolean =
+        message.isNotBlank() && message.codePointCount(0, message.length) <= minOf(maxMessageLength, DEFAULT_MAX_MESSAGE_LENGTH)
+
     /** The agent serving a keeper role and the key of its persona in the private persona file. */
     data class Keeper(
         val agentId: UUID,
@@ -71,7 +74,7 @@ data class InfoDeskProperties(
 
         /** The column check in V4__info_desk_handoff.sql. */
         const val MAX_STORED_CONTENT_LENGTH = 1000
-        const val DEFAULT_MAX_MESSAGE_LENGTH = 1000
+        const val DEFAULT_MAX_MESSAGE_LENGTH = 8000
         const val DEFAULT_PURGE_BATCH = 500
 
         val DEFAULT_PHASE_STARTS: Map<VillagePhase, LocalTime> =

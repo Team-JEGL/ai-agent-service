@@ -66,10 +66,10 @@ class ImpressionPolicyTest {
         val persona = Persona("fake", "가짜", emptyList(), emptyList(), emptySet())
         val plain = DialogueContext(persona, KeeperRole.DAY_KEEPER, VillagePhase.DAY, emptyList(), emptyList(), "안녕")
         val assembler = PromptAssembler(mapper)
-        val without = assembler.assemble(plain).lines()
-        assertThat(assembler.assemble(plain.copy(impression = ImpressionStage.NEUTRAL)).lines()).isEqualTo(without)
+        val without = assembler.assemble(plain).systemInstruction.lines()
+        assertThat(assembler.assemble(plain.copy(impression = ImpressionStage.NEUTRAL)).systemInstruction.lines()).isEqualTo(without)
         listOf(ImpressionStage.DISTANT, ImpressionStage.FAMILIAR, ImpressionStage.CLOSE).forEach { stage ->
-            val lines = assembler.assemble(plain.copy(impression = stage)).lines()
+            val lines = assembler.assemble(plain.copy(impression = stage)).systemInstruction.lines()
             val tone = lines.single { it !in without }
             assertThat(lines - tone).isEqualTo(without)
             assertThat(tone).contains("말투와 잡담에만", "도움·규칙·보상·판정은 누구에게나 똑같이").doesNotContainPattern("\\d")

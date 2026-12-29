@@ -27,6 +27,8 @@ data class InferenceCall(
     val input: String,
     val key: UUID,
     val deadline: Instant,
+    val systemInstruction: String? = null,
+    val userContext: String? = null,
 )
 
 sealed interface InferenceResult {
@@ -93,7 +95,10 @@ class GatewayInferenceClient(
                     "featureKey" to call.featureKey,
                     "modelId" to call.modelId,
                     "input" to call.input,
-                ),
+                ).apply {
+                    call.systemInstruction?.let { put("systemInstruction", it) }
+                    call.userContext?.let { put("userContext", it) }
+                },
             )
         var lastStatus: Int? = null
         var attempt = 0

@@ -90,8 +90,7 @@ class InfoDeskReplyService(
         facts: List<Fact> = emptyList(),
     ): InfoDeskReply {
         val settings = properties.infoDesk
-        val length = message.codePointCount(0, message.length)
-        if (message.isBlank() || length > settings.maxMessageLength) {
+        if (!settings.accepts(message)) {
             throw ProblemException(400, Problems.VALIDATION_FAILED, listOf(FieldError("/message", "INVALID_FORMAT")))
         }
         val now = clock.instant()
@@ -103,11 +102,23 @@ class InfoDeskReplyService(
         val memo = memos.deliver(userId, keeper.agentId, now)
         val context = DialogueContext(persona, shift.role, shift.phase.phase, memo, facts, message, impression)
         val input = assembler.assemble(context)
-        if (input.length > MAX_INPUT) {
+        if (listOf(input.systemInstruction, input.userContext).any { it.codePointCount(0, it.length) > MAX_INPUT }) {
             throw ProblemException(400, Problems.VALIDATION_FAILED, listOf(FieldError("/message", "TOO_LONG")))
         }
         val task = tasks.open(keeper.agentId, FEATURE)
-        val result = model.infer(InferenceCall(task.id, FEATURE, settings.modelId, input, ids.next(), task.deadline))
+        val result =
+            model.infer(
+                InferenceCall(
+                    task.id,
+                    FEATURE,
+                    settings.modelId,
+                    input.message,
+                    ids.next(),
+                    task.deadline,
+                    input.systemInstruction,
+                    input.userContext,
+                ),
+            )
         if (result !is InferenceResult.Completed) return InfoDeskReply.Failed(shift.role, shift.phase.phase, result)
         val verdict = guard.check(result.output, facts)
         val text = verdict.text
@@ -125,6 +136,6 @@ class InfoDeskReplyService(
         const val FEATURE = "info-desk.reply"
 
         /** The Gateway's input limit (createAiInference). */
-        const val MAX_INPUT = 4096
+        const val MAX_INPUT = 8000
     }
 }

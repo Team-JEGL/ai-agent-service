@@ -204,6 +204,14 @@ class InfoDeskApiTest
         }
 
         @Test
+        fun `eight thousand code points arrive intact beside the server instructions`() {
+            val message = "🌱".repeat(8000)
+            desk.reply(user, message)
+            assertThat(model.calls.single().input).isEqualTo(message)
+            assertThat(model.calls.single().systemInstruction).doesNotContain(message)
+        }
+
+        @Test
         fun `the keeper on duty answers with delivered memos and the flaw guard holds bad answers`() {
             memos.agree(user, setOf(HandoffItemType.PREFERRED_NAME))
             memos.handOver(user, dayAgent, listOf(HandoffItem(HandoffItemType.PREFERRED_NAME, "테스트 손님")))
@@ -211,7 +219,7 @@ class InfoDeskApiTest
             val dayAnswer = desk.reply(user, "안녕하세요")
             assertThat(dayAnswer).isInstanceOf(InfoDeskReply.Answered::class.java)
             assertThat(dayAnswer.role).isEqualTo(KeeperRole.DAY_KEEPER)
-            assertThat(model.calls.single().input).contains("테스트 낮지기").doesNotContain("테스트 손님")
+            assertThat(model.calls.single().systemInstruction).contains("테스트 낮지기").doesNotContain("테스트 손님")
             assertThat(model.calls.single().featureKey).isEqualTo("info-desk.reply")
             assertThat(model.calls.single().modelId).isEqualTo("mock:fixture-v1")
 
@@ -222,8 +230,9 @@ class InfoDeskApiTest
                 nightAnswer,
             ).isEqualTo(InfoDeskReply.Answered(KeeperRole.NIGHT_KEEPER, VillagePhase.NIGHT, "Mock inference completed."))
             // The model is told the placeholder and what it means, never the value.
-            assertThat(model.calls.last().input).contains("테스트 밤지기", "테스트 손님", "\"{{handover}}\":\"아침 교대 시각\"")
-            assertThat(model.calls.last().input).doesNotContain("7시")
+            assertThat(model.calls.last().userContext).contains("테스트 손님")
+            assertThat(model.calls.last().systemInstruction).contains("테스트 밤지기", "\"{{handover}}\":\"아침 교대 시각\"")
+            assertThat(model.calls.last().systemInstruction).doesNotContain("7시")
 
             model.output = "그건 나중에 알려 줄게."
             assertThat((desk.reply(user, "질문") as InfoDeskReply.Held).violations).containsExactly(FlawViolation.DEFERRED_ANSWER)
@@ -257,7 +266,7 @@ class InfoDeskApiTest
             }
 
             assertThatThrownBy { desk.reply(user, " ") }.isInstanceOf(ProblemException::class.java)
-            assertThatThrownBy { desk.reply(user, "가".repeat(1001)) }.isInstanceOf(ProblemException::class.java)
+            assertThatThrownBy { desk.reply(user, "가".repeat(8001)) }.isInstanceOf(ProblemException::class.java)
         }
 
         @Test
@@ -287,9 +296,9 @@ class InfoDeskApiTest
             // A replying keeper only ever sees the asking user's memos.
             clock.now = kst("20:00")
             desk.reply(other, "안녕하세요")
-            assertThat(model.calls.last().input).doesNotContain("테스트 손님")
+            assertThat(model.calls.last().userContext).doesNotContain("테스트 손님")
             desk.reply(user, "안녕하세요")
-            assertThat(model.calls.last().input).contains("테스트 손님")
+            assertThat(model.calls.last().userContext).contains("테스트 손님")
         }
 
         @Test

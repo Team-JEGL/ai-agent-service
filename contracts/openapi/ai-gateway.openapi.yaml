@@ -240,8 +240,18 @@ components:
         input:
           type: string
           minLength: 1
-          maxLength: 4096
-          description: 호출 서비스가 구성한 텍스트 입력. 4096 Unicode 코드포인트 상한은 초안 기술 한도다.
+          maxLength: 8000
+          description: 유저 글 또는 일반 입력. Unicode 코드포인트 기준.
+        systemInstruction:
+          type: string
+          minLength: 1
+          maxLength: 8000
+          description: 서버가 작성한 고정 설정과 사실 자리표시자. 유저 글과 메모 제외.
+        userContext:
+          type: string
+          minLength: 1
+          maxLength: 8000
+          description: 인계 메모 등 신뢰하지 않는 유저 데이터.
     AiInferenceResponse:
       type: object
       required: [inferenceId, modelId, output, usage, cost]
