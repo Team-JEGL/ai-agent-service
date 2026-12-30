@@ -4,6 +4,7 @@ import com.github.teamjegl.ai.agent.InfoDeskFixtures.dayAgent
 import com.github.teamjegl.ai.agent.InfoDeskFixtures.kst
 import com.github.teamjegl.ai.agent.InfoDeskFixtures.nightAgent
 import com.github.teamjegl.ai.agent.dialogue.FlawViolation
+import com.github.teamjegl.ai.agent.gateway.InferenceResult
 import com.github.teamjegl.ai.agent.infodesk.HandoffItem
 import com.github.teamjegl.ai.agent.infodesk.HandoffItemType
 import com.github.teamjegl.ai.agent.infodesk.HandoffMemoService
@@ -11,12 +12,15 @@ import com.github.teamjegl.ai.agent.infodesk.InfoDeskReply
 import com.github.teamjegl.ai.agent.infodesk.InfoDeskReplyService
 import com.github.teamjegl.ai.agent.infodesk.KeeperRole
 import com.github.teamjegl.ai.agent.infodesk.VillagePhase
+import com.github.teamjegl.ai.agent.lifecycle.AgentStore
+import com.github.teamjegl.ai.agent.lifecycle.KillSwitchService
 import com.github.teamjegl.ai.shared.ProblemException
 import com.github.teamjegl.ai.shared.TestClock
 import com.github.teamjegl.ai.shared.TestIssuer
 import com.github.teamjegl.common.core.UuidV7Generator
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
+import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
@@ -27,6 +31,7 @@ import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
 import tools.jackson.databind.ObjectMapper
+import tools.jackson.databind.node.JsonNodeFactory
 import java.util.UUID
 
 /** Info desk with the handoff memo switched on (as it would be once Q-14 is decided), fake keepers only. */
@@ -38,6 +43,8 @@ class InfoDeskApiTest
         private val memos: HandoffMemoService,
         private val desk: InfoDeskReplyService,
         private val model: RecordingModel,
+        private val killSwitches: KillSwitchService,
+        private val agents: AgentStore,
         private val clock: TestClock,
         private val db: JdbcClient,
         mapper: ObjectMapper,
@@ -52,9 +59,15 @@ class InfoDeskApiTest
         @BeforeEach
         fun setUp() {
             InfoDeskFixtures.ensureKeepers()
+            InfoDeskFixtures.resetSwitches(killSwitches, agents)
             clock.now = kst("12:00")
-            model.calls.clear()
-            model.output = "Mock inference completed."
+            model.reset()
+        }
+
+        @AfterEach
+        fun tearDown() {
+            model.reset()
+            InfoDeskFixtures.resetSwitches(killSwitches, agents)
         }
 
         @Test
@@ -302,11 +315,82 @@ class InfoDeskApiTest
         }
 
         @Test
-        fun `a keeper that may not run gets no task`() {
+        fun `a stopped or expired keeper gets no task and no model call while input validation stays 400`() {
+            val beforeGlobal = taskRows(dayAgent)
+            InfoDeskFixtures.engageGlobal(killSwitches)
+            assertThatThrownBy { desk.reply(user, "안녕하세요") }
+                .isInstanceOfSatisfying(ProblemException::class.java) {
+                    assertThat(it.status).isEqualTo(409)
+                    assertThat(it.code).isEqualTo("AI_TASK_NOT_PERMITTED")
+                }
+            assertThatThrownBy { desk.reply(user, " ") }
+                .isInstanceOfSatisfying(ProblemException::class.java) {
+                    assertThat(it.status).isEqualTo(400)
+                    assertThat(it.code).isEqualTo("VALIDATION_FAILED")
+                }
+            assertThatThrownBy { desk.reply(user, "가".repeat(8001)) }
+                .isInstanceOfSatisfying(ProblemException::class.java) {
+                    assertThat(it.status).isEqualTo(400)
+                    assertThat(it.code).isEqualTo("VALIDATION_FAILED")
+                }
+            assertThat(model.calls).isEmpty()
+            assertThat(taskRows(dayAgent)).isEqualTo(beforeGlobal)
+            InfoDeskFixtures.resetSwitches(killSwitches, agents)
+
+            val beforeAgent = taskRows(dayAgent)
+            InfoDeskFixtures.engageAgent(killSwitches, dayAgent)
+            assertThatThrownBy { desk.reply(user, "안녕하세요") }
+                .isInstanceOfSatisfying(ProblemException::class.java) {
+                    assertThat(it.status).isEqualTo(409)
+                    assertThat(it.code).isEqualTo("AI_TASK_NOT_PERMITTED")
+                }
+            assertThat(model.calls).isEmpty()
+            assertThat(taskRows(dayAgent)).isEqualTo(beforeAgent)
+            InfoDeskFixtures.resetSwitches(killSwitches, agents)
+
+            val beforeExpired = taskRows(dayAgent)
             clock.now = kst("12:00", "2028-02-01")
             assertThatThrownBy { desk.reply(user, "안녕하세요") }
-                .isInstanceOfSatisfying(ProblemException::class.java) { assertThat(it.code).isEqualTo("AI_TASK_NOT_PERMITTED") }
+                .isInstanceOfSatisfying(ProblemException::class.java) {
+                    assertThat(it.status).isEqualTo(409)
+                    assertThat(it.code).isEqualTo("AI_TASK_NOT_PERMITTED")
+                }
             assertThat(model.calls).isEmpty()
+            assertThat(taskRows(dayAgent)).isEqualTo(beforeExpired)
+        }
+
+        @Test
+        fun `stopping or expiring during inference suppresses answered, held and failed replies`() {
+            val cases =
+                listOf<Pair<() -> Unit, InferenceResult>>(
+                    { InfoDeskFixtures.engageGlobal(killSwitches) } to
+                        InferenceResult.Completed(UUID.randomUUID(), "Mock inference completed.", JsonNodeFactory.instance.objectNode()),
+                    { InfoDeskFixtures.engageAgent(killSwitches, dayAgent) } to
+                        InferenceResult.Completed(UUID.randomUUID(), "그건 나중에 알려 줄게.", JsonNodeFactory.instance.objectNode()),
+                    { InfoDeskFixtures.engageGlobal(killSwitches) } to
+                        InferenceResult.Failed(503, "UPSTREAM_UNAVAILABLE"),
+                    { InfoDeskFixtures.engageAgent(killSwitches, dayAgent) } to
+                        InferenceResult.InProgress,
+                    { InfoDeskFixtures.engageGlobal(killSwitches) } to
+                        InferenceResult.Unconfirmed(504),
+                    { clock.now = kst("12:00", "2028-02-01") } to
+                        InferenceResult.Completed(UUID.randomUUID(), "Mock inference completed.", JsonNodeFactory.instance.objectNode()),
+                )
+            cases.forEach { (stopDuringInference, outcome) ->
+                clock.now = kst("12:00")
+                model.reset()
+                InfoDeskFixtures.resetSwitches(killSwitches, agents)
+                model.respond = {
+                    stopDuringInference()
+                    outcome
+                }
+                assertThatThrownBy { desk.reply(user, "안녕하세요") }
+                    .isInstanceOfSatisfying(ProblemException::class.java) {
+                        assertThat(it.status).isEqualTo(409)
+                        assertThat(it.code).isEqualTo("AI_TASK_NOT_PERMITTED")
+                    }
+                assertThat(model.calls).hasSize(1)
+            }
         }
 
         private fun texts(node: tools.jackson.databind.JsonNode) = (0 until node.size()).map { node[it].asString() }
@@ -315,6 +399,13 @@ class InfoDeskApiTest
             db
                 .sql("SELECT count(*) FROM ai_info_desk_handoff_memo WHERE user_id = :user")
                 .param("user", user)
+                .query(Int::class.java)
+                .single()
+
+        private fun taskRows(agent: UUID): Int =
+            db
+                .sql("SELECT count(*) FROM ai_task WHERE agent_id = :agent")
+                .param("agent", agent)
                 .query(Int::class.java)
                 .single()
 

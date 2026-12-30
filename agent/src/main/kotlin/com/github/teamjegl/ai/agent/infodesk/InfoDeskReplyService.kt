@@ -97,6 +97,7 @@ class InfoDeskReplyService(
         val shift = villageClock.shiftAt(now)
         val keeper = settings.keepers[shift.role] ?: throw unstaffed()
         val persona = personas.find(keeper.personaKey) ?: throw unstaffed()
+        tasks.requireRunnable(keeper.agentId)
         // An answer about server facts is help, not small talk: it gets no impression, so it is the same for everyone.
         val impression = if (facts.isEmpty()) impressions.toneStage(userId, keeper.agentId) else null
         val memo = memos.deliver(userId, keeper.agentId, now)
@@ -119,6 +120,7 @@ class InfoDeskReplyService(
                     input.userContext,
                 ),
             )
+        tasks.requireRunnable(keeper.agentId)
         if (result !is InferenceResult.Completed) return InfoDeskReply.Failed(shift.role, shift.phase.phase, result)
         val verdict = guard.check(result.output, facts)
         val text = verdict.text

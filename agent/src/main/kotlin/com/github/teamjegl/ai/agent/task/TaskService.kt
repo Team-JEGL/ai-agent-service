@@ -49,6 +49,13 @@ class TaskService(
 ) {
     private val ids = UuidV7Generator()
 
+    /** Verifies that [agentId] is active, inside its activity period, and not stopped by a Kill Switch. */
+    fun requireRunnable(agentId: UUID) {
+        val now = clock.instant()
+        val agent = agents.find(agentId) ?: throw AgentProblem.notFound()
+        if (!mayRun(agent, agents.globalKillSwitch(), now)) throw notPermitted()
+    }
+
     /** Opens a task for an agent that may run now. */
     fun open(
         agentId: UUID,

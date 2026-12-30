@@ -1,8 +1,11 @@
 package com.github.teamjegl.ai.agent
 
+import com.github.teamjegl.ai.agent.audit.AuditContext
 import com.github.teamjegl.ai.agent.gateway.InferenceCall
 import com.github.teamjegl.ai.agent.gateway.InferenceResult
 import com.github.teamjegl.ai.agent.infodesk.DialogueModel
+import com.github.teamjegl.ai.agent.lifecycle.AgentStore
+import com.github.teamjegl.ai.agent.lifecycle.KillSwitchService
 import com.github.teamjegl.common.core.UuidV7Generator
 import org.assertj.core.api.Assertions.assertThat
 import org.springframework.boot.test.context.TestConfiguration
@@ -24,11 +27,20 @@ import java.util.concurrent.CopyOnWriteArrayList
 /** Stands in for the Gateway: records the assembled input and answers with [output]. No model is called. */
 class RecordingModel : DialogueModel {
     @Volatile var output: String = "Mock inference completed."
+
+    @Volatile var respond: ((InferenceCall) -> InferenceResult)? = null
     val calls = CopyOnWriteArrayList<InferenceCall>()
 
     override fun infer(call: InferenceCall): InferenceResult {
         calls += call
-        return InferenceResult.Completed(UUID.randomUUID(), output, JsonNodeFactory.instance.objectNode())
+        return respond?.invoke(call)
+            ?: InferenceResult.Completed(UUID.randomUUID(), output, JsonNodeFactory.instance.objectNode())
+    }
+
+    fun reset() {
+        calls.clear()
+        output = "Mock inference completed."
+        respond = null
     }
 }
 
@@ -46,6 +58,9 @@ object InfoDeskFixtures {
     val nightAgent: UUID = ids.next()
     val dayUser: UUID = ids.next()
     val nightUser: UUID = ids.next()
+    private val admin: UUID = ids.next()
+    private val approver: UUID = ids.next()
+    private val releaser: UUID = ids.next()
 
     val personaFile: String by lazy {
         val file = Files.createTempFile("fake-personas", ".json")
@@ -93,6 +108,35 @@ object InfoDeskFixtures {
                 ).param("id", agent)
                 .param("user", user)
                 .update()
+        }
+    }
+
+    fun engageGlobal(killSwitches: KillSwitchService) {
+        killSwitches.engageGlobal("INCIDENT", AuditContext(admin))
+    }
+
+    fun engageAgent(
+        killSwitches: KillSwitchService,
+        agentId: UUID,
+    ) {
+        killSwitches.engageAgent(agentId, "INCIDENT", AuditContext(admin))
+    }
+
+    fun resetSwitches(
+        killSwitches: KillSwitchService,
+        agents: AgentStore,
+    ) {
+        if (killSwitches.global().engaged) {
+            val request = killSwitches.requestGlobalRelease("INCIDENT_RESOLVED", AuditContext(admin))
+            killSwitches.approveRelease(request.id, AuditContext(approver))
+            killSwitches.releaseGlobal("INCIDENT_RESOLVED", request.id, AuditContext(releaser))
+        }
+        listOf(dayAgent, nightAgent).forEach { agentId ->
+            if (agents.find(agentId)?.killSwitchEngaged == true) {
+                val request = killSwitches.requestAgentRelease(agentId, "INCIDENT_RESOLVED", AuditContext(admin))
+                killSwitches.approveRelease(request.id, AuditContext(approver))
+                killSwitches.releaseAgent(agentId, "INCIDENT_RESOLVED", request.id, AuditContext(releaser))
+            }
         }
     }
 }
