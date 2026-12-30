@@ -222,14 +222,44 @@ class InfoDeskReplyOrderTest {
         verifyNoInteractions(tasks, impressions, memos)
     }
 
+    @Test
+    fun `missing persona for an assigned keeper stays 503 even when stopped`() {
+        val tasks = mock(TaskService::class.java)
+        val impressions = mock(ImpressionService::class.java)
+        val memos = mock(HandoffMemoService::class.java)
+        val modelCalls = mutableListOf<InferenceCall>()
+        doThrow(ProblemException(409, "AI_TASK_NOT_PERMITTED")).`when`(tasks).requireRunnable(dayAgent)
+        val desk =
+            replyService(
+                tasks,
+                impressions,
+                memos,
+                DialogueModel {
+                    modelCalls += it
+                    completed("ok")
+                },
+                staffed = true,
+                withPersonas = false,
+            )
+
+        assertThatThrownBy { desk.reply(user, "안녕하세요") }
+            .isInstanceOfSatisfying(ProblemException::class.java) {
+                assertThat(it.status).isEqualTo(503)
+                assertThat(it.code).isEqualTo("AI_INFO_DESK_UNSTAFFED")
+            }
+        verifyNoInteractions(tasks, impressions, memos)
+        assertThat(modelCalls).isEmpty()
+    }
+
     private fun replyService(
         tasks: TaskService,
         impressions: ImpressionService,
         memos: HandoffMemoService,
         model: DialogueModel,
         staffed: Boolean = true,
+        withPersonas: Boolean = staffed,
     ): InfoDeskReplyService {
-        val props = properties(staffed)
+        val props = properties(staffed, withPersonas)
         return InfoDeskReplyService(
             properties = props,
             villageClock = VillageClock(props),
@@ -244,7 +274,10 @@ class InfoDeskReplyOrderTest {
         )
     }
 
-    private fun properties(staffed: Boolean = true): AgentProperties {
+    private fun properties(
+        staffed: Boolean = true,
+        withPersonas: Boolean = staffed,
+    ): AgentProperties {
         val keepers =
             if (staffed) {
                 mapOf(
@@ -259,7 +292,7 @@ class InfoDeskReplyOrderTest {
             infoDesk =
                 InfoDeskProperties(
                     keepers = keepers,
-                    personasPath = if (staffed) InfoDeskFixtures.personaFile else "",
+                    personasPath = if (withPersonas) InfoDeskFixtures.personaFile else "",
                 ),
         )
     }
