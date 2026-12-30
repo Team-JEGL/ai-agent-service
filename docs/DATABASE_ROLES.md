@@ -16,17 +16,17 @@
 
 `deploy/postgres/init-roles.sh`는 `ai_agent` 데이터베이스에 한해 다음 네 개의 `NOLOGIN` 기능 역할을 추가로 사전 프로비저닝합니다. 이 역할들과 관련 권한은 `ai_agent` 쪽에만 부여되며, Gateway 계정(`ai_gateway_*`)에는 부여되지 않습니다.
 
-| 역할 | 속성 | `ai_agent_migrator` | `ai_agent_app_login` | `ai_agent_audit_purger_login` | `ai_agent` `public` 스키마 |
+| 역할 | 속성 | `ai_agent_migrator` | `ai_agent_app_login` | `ai_agent_audit_purger_login` | `ai_agent` DB `CONNECT` 및 `public` 스키마 `USAGE` |
 | --- | --- | --- | --- | --- | --- |
-| `r19_editor` | `NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE` | `REVOKE` | `REVOKE` | `REVOKE` | `USAGE` (`CREATE` 없음) |
-| `r19_workflow` | `NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE` | `ADMIN TRUE, INHERIT FALSE, SET FALSE` | `REVOKE` | `REVOKE` | `USAGE` (`CREATE` 없음) |
-| `r19_runtime` | `NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE` | `REVOKE` | `ADMIN FALSE, INHERIT TRUE` | `REVOKE` | `USAGE` (`CREATE` 없음) |
-| `r19_auditor` | `NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE` | `REVOKE` | `REVOKE` | `REVOKE` | `USAGE` (`CREATE` 없음) |
+| `r19_editor` | `NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS` | `REVOKE` | `REVOKE` | `REVOKE` | `CONNECT` + `public` `USAGE` (`CREATE` 없음) |
+| `r19_workflow` | `NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS` | `ADMIN TRUE, INHERIT FALSE, SET FALSE` | `REVOKE` | `REVOKE` | `CONNECT` + `public` `USAGE` (`CREATE` 없음) |
+| `r19_auditor` | `NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS` | `REVOKE` | `REVOKE` | `REVOKE` | `CONNECT` + `public` `USAGE` (`CREATE` 없음) |
+| `r19_runtime` | `NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS` | `REVOKE` | `ADMIN FALSE, INHERIT TRUE, SET FALSE` | `REVOKE` | `public` `USAGE`만 (`CONNECT`는 서비스 로그인이 이미 보유) |
 
-- 네 역할 중 이미 존재하는 역할에 `LOGIN`이나 상승된 속성이 켜져 있더라도, 스크립트를 다시 실행하면 `NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE`로 되돌립니다.
+- 네 역할 중 이미 존재하는 역할에 `LOGIN`이나 상승된 속성이 켜져 있더라도, 스크립트를 다시 실행하면 `NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`로 되돌립니다.
 - `ai_agent_migrator`는 `r19_workflow`에 대해 `ADMIN TRUE, INHERIT FALSE, SET FALSE`만 가집니다(권한 상속이나 `SET ROLE` 전환 없이 역할 부여·회수 관리만 가능).
-- `ai_agent_app_login`에는 `r19_runtime`만 부여하고 `r19_editor`, `r19_workflow`, `r19_auditor`는 명시적으로 회수합니다. `ai_agent_audit_purger_login`에서는 네 역할을 모두 명시적으로 회수합니다.
-- `r19_editor`, `r19_workflow`, `r19_auditor`는 서비스 로그인에 부여하지 않으며, 후속 마이그레이션과 분리된 전용 로그인 계정에 할당합니다.
+- `ai_agent_app_login`에는 `r19_runtime`만 `WITH ADMIN FALSE, INHERIT TRUE, SET FALSE`로 부여합니다. 잘못 부여된 역할 소속은 `pg_auth_members`의 부여자(`grantor`)별로 `REVOKE ... GRANTED BY ...`로 회수(`CASCADE` 미사용)한 뒤, 마지막에 금지된 멤버십(간접 소속 포함)이 남지 않았는지와 `ai_agent_migrator`의 `r19_workflow` `ADMIN OPTION` 보유 여부를 검증해 위반 시 실패합니다.
+- `r19_editor`, `r19_workflow`, `r19_auditor`는 `ai_agent` DB의 `CONNECT`와 `public` 스키마 `USAGE` 권한을 가지며(`ai_gateway` DB에는 부여하지 않음), 서비스 로그인에는 부여하지 않고 후속 단계의 전용 로그인 계정에 할당합니다.
 
 후속 마이그레이션 배포 전, `ai_agent_migrator` 계정에서 아래 점검 질의가 `true`이고 네 역할이 모두 `rolcanlogin = false`인지 확인할 수 있습니다.
 
@@ -59,7 +59,10 @@ ORDER BY rolname;
    ```bash
    docker compose -f deploy/compose.local.yml --env-file deploy/.env up -d
    ```
-   - 이미 초기화한 로컬 PostgreSQL 볼륨이 있으면 `/docker-entrypoint-initdb.d/01-init-roles.sh`가 자동으로 다시 실행되지 않습니다. 기존 볼륨을 유지한 채 후속 버전을 실행하려면 `deploy/postgres/init-roles.sh`를 수동으로 한 번 다시 실행하세요.
+   - 이미 초기화한 로컬 PostgreSQL 볼륨이 있으면 `/docker-entrypoint-initdb.d/01-init-roles.sh`가 자동으로 다시 실행되지 않습니다. 기존 볼륨을 유지한 채 후속 버전을 실행하려면 아래 명령으로 역할 준비 스크립트를 한 번 다시 실행하세요.
+     ```bash
+     docker compose -f deploy/compose.local.yml --env-file deploy/.env exec postgres bash /docker-entrypoint-initdb.d/01-init-roles.sh
+     ```
 3. 서비스 실행 시 환경변수로 3개 계정을 각각 전달합니다.
    - Gateway: `AI_GATEWAY_DB_URL`, `AI_GATEWAY_MIGRATION_DB_USER`/`PASSWORD`, `AI_GATEWAY_DB_USER`/`PASSWORD`, `AI_GATEWAY_AUDIT_PURGE_DB_USER`/`PASSWORD`
    - Agent: `AI_AGENT_DB_URL`, `AI_AGENT_MIGRATION_DB_USER`/`PASSWORD`, `AI_AGENT_DB_USER`/`PASSWORD`, `AI_AGENT_AUDIT_PURGE_DB_USER`/`PASSWORD`

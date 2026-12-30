@@ -187,41 +187,80 @@ provision_agent_roles() {
   local purger_user="$4"
 
   "$PSQL_BIN" "${PSQL_ADMIN_ARGS[@]}" --dbname "$db_name" \
+    -v db_name="$db_name" \
     -v migrator_user="$migrator_user" \
     -v app_user="$app_user" \
     -v purger_user="$purger_user" <<'SQL'
-DO $$
-DECLARE
-    role_name text;
-BEGIN
-    FOREACH role_name IN ARRAY ARRAY['r19_editor', 'r19_workflow', 'r19_runtime', 'r19_auditor'] LOOP
-        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role_name) THEN
-            BEGIN
-                EXECUTE format('CREATE ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE', role_name);
-            EXCEPTION WHEN duplicate_object OR unique_violation THEN
-                NULL;
-            END;
-        END IF;
-        EXECUTE format('ALTER ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE', role_name);
-    END LOOP;
-END
-$$;
+SELECT format('CREATE ROLE %I NOLOGIN', r.rolname)
+FROM unnest(ARRAY['r19_editor', 'r19_workflow', 'r19_runtime', 'r19_auditor']) AS r(rolname)
+WHERE NOT EXISTS (SELECT 1 FROM pg_roles p WHERE p.rolname = r.rolname)\gexec
+
+SELECT format(
+    'ALTER ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS',
+    r.rolname
+)
+FROM unnest(ARRAY['r19_editor', 'r19_workflow', 'r19_runtime', 'r19_auditor']) AS r(rolname)\gexec
+
+SELECT format(
+    'REVOKE %I FROM %I GRANTED BY %I',
+    r.rolname,
+    m.rolname,
+    g.rolname
+)
+FROM pg_auth_members am
+JOIN pg_roles r ON r.oid = am.roleid
+JOIN pg_roles m ON m.oid = am.member
+JOIN pg_roles g ON g.oid = am.grantor
+WHERE (m.rolname = :'app_user' AND r.rolname IN ('r19_editor', 'r19_workflow', 'r19_auditor'))
+   OR (m.rolname = :'purger_user' AND r.rolname IN ('r19_editor', 'r19_workflow', 'r19_runtime', 'r19_auditor'))
+   OR (m.rolname = :'migrator_user' AND r.rolname IN ('r19_editor', 'r19_runtime', 'r19_auditor'))
+ORDER BY m.rolname, r.rolname, g.rolname\gexec
 
 SELECT format(
     'GRANT r19_workflow TO %I WITH ADMIN TRUE, INHERIT FALSE, SET FALSE',
     :'migrator_user'
 )\gexec
-SELECT format('REVOKE r19_editor, r19_runtime, r19_auditor FROM %I', :'migrator_user')\gexec
 
 SELECT format(
-    'GRANT r19_runtime TO %I WITH ADMIN FALSE, INHERIT TRUE',
+    'GRANT r19_runtime TO %I WITH ADMIN FALSE, INHERIT TRUE, SET FALSE',
     :'app_user'
 )\gexec
-SELECT format('REVOKE r19_editor, r19_workflow, r19_auditor FROM %I', :'app_user')\gexec
 
-SELECT format('REVOKE r19_editor, r19_workflow, r19_runtime, r19_auditor FROM %I', :'purger_user')\gexec
-
+SELECT format(
+    'GRANT CONNECT ON DATABASE %I TO r19_editor, r19_workflow, r19_auditor',
+    :'db_name'
+)\gexec
+SELECT format('REVOKE CONNECT ON DATABASE %I FROM r19_runtime', :'db_name')\gexec
 GRANT USAGE ON SCHEMA public TO r19_editor, r19_workflow, r19_runtime, r19_auditor;
+
+SELECT format(
+    'DO $check$ BEGIN RAISE EXCEPTION %L; END $check$',
+    'Disallowed role membership remains: ' || m.rolname || ' is a member of ' || r.rolname
+)
+FROM (
+    SELECT :'app_user'::text AS member_name, r.role_name
+    FROM unnest(ARRAY['r19_editor', 'r19_workflow', 'r19_auditor']) AS r(role_name)
+    UNION ALL
+    SELECT :'purger_user'::text AS member_name, r.role_name
+    FROM unnest(ARRAY['r19_editor', 'r19_workflow', 'r19_runtime', 'r19_auditor']) AS r(role_name)
+    UNION ALL
+    SELECT :'migrator_user'::text AS member_name, r.role_name
+    FROM unnest(ARRAY['r19_editor', 'r19_runtime', 'r19_auditor']) AS r(role_name)
+) expected
+JOIN pg_roles m ON m.rolname = expected.member_name
+JOIN pg_roles r ON r.rolname = expected.role_name
+WHERE pg_has_role(m.oid, r.oid, 'MEMBER')\gexec
+
+SELECT format(
+    'DO $check$ BEGIN RAISE EXCEPTION %L; END $check$',
+    'Migration account lacks ADMIN OPTION on r19_workflow: ' || :'migrator_user'
+)
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM pg_roles m
+    WHERE m.rolname = :'migrator_user'
+      AND pg_has_role(m.oid, 'r19_workflow', 'MEMBER WITH ADMIN OPTION')
+)\gexec
 SQL
 }
 

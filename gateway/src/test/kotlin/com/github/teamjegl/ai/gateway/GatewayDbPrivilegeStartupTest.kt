@@ -53,9 +53,11 @@ class GatewayDbPrivilegeStartupTest {
         val sql =
             """
             SELECT r.rolname
-            FROM pg_roles r
-            WHERE r.rolname IN ('r19_editor', 'r19_workflow', 'r19_runtime', 'r19_auditor')
-              AND pg_has_role(?::name, r.oid, 'MEMBER')
+            FROM pg_auth_members am
+            JOIN pg_roles r ON r.oid = am.roleid
+            JOIN pg_roles m ON m.oid = am.member
+            WHERE m.rolname = ?
+              AND r.rolname IN ('r19_editor', 'r19_workflow', 'r19_runtime', 'r19_auditor')
             """.trimIndent()
         return connection.prepareStatement(sql).use { stmt ->
             stmt.setString(1, login)

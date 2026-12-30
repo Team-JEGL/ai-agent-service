@@ -159,7 +159,45 @@ object TestDatabase {
     private fun provisionAgentRoles(
         stmt: Statement,
         accounts: ServiceDbAccounts,
+    ) = AgentRoleProvisioner.apply(stmt, accounts)
+
+    private fun ephemeralPassword(): String {
+        val bytes = ByteArray(24)
+        random.nextBytes(bytes)
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+    }
+}
+
+private object AgentRoleProvisioner {
+    fun apply(
+        stmt: Statement,
+        accounts: ServiceDbAccounts,
     ) {
+        upsertFunctionalRoles(stmt)
+        revokeDisallowedMemberships(stmt, accounts)
+        stmt.execute("GRANT r19_workflow TO ${accounts.migratorUser} WITH ADMIN TRUE, INHERIT FALSE, SET FALSE")
+        stmt.execute("GRANT r19_runtime TO ${accounts.appUser} WITH ADMIN FALSE, INHERIT TRUE, SET FALSE")
+        stmt.execute(
+            """
+            DO ${'$'}${'$'}
+            BEGIN
+                EXECUTE format(
+                    'GRANT CONNECT ON DATABASE %I TO r19_editor, r19_workflow, r19_auditor',
+                    current_database()
+                );
+                EXECUTE format(
+                    'REVOKE CONNECT ON DATABASE %I FROM r19_runtime',
+                    current_database()
+                );
+            END
+            ${'$'}${'$'};
+            """.trimIndent(),
+        )
+        stmt.execute("GRANT USAGE ON SCHEMA public TO r19_editor, r19_workflow, r19_runtime, r19_auditor")
+        verify(stmt, accounts)
+    }
+
+    private fun upsertFunctionalRoles(stmt: Statement) {
         stmt.execute(
             """
             DO ${'$'}${'$'}
@@ -168,29 +206,98 @@ object TestDatabase {
             BEGIN
                 FOREACH role_name IN ARRAY ARRAY['r19_editor', 'r19_workflow', 'r19_runtime', 'r19_auditor'] LOOP
                     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role_name) THEN
-                        BEGIN
-                            EXECUTE format('CREATE ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE', role_name);
-                        EXCEPTION WHEN duplicate_object OR unique_violation THEN
-                            NULL;
-                        END;
+                        EXECUTE format('CREATE ROLE %I NOLOGIN', role_name);
                     END IF;
-                    EXECUTE format('ALTER ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE', role_name);
+                    EXECUTE format(
+                        'ALTER ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS',
+                        role_name
+                    );
                 END LOOP;
             END
             ${'$'}${'$'};
             """.trimIndent(),
         )
-        stmt.execute("GRANT r19_workflow TO ${accounts.migratorUser} WITH ADMIN TRUE, INHERIT FALSE, SET FALSE")
-        stmt.execute("REVOKE r19_editor, r19_runtime, r19_auditor FROM ${accounts.migratorUser}")
-        stmt.execute("GRANT r19_runtime TO ${accounts.appUser} WITH ADMIN FALSE, INHERIT TRUE")
-        stmt.execute("REVOKE r19_editor, r19_workflow, r19_auditor FROM ${accounts.appUser}")
-        stmt.execute("REVOKE r19_editor, r19_workflow, r19_runtime, r19_auditor FROM ${accounts.purgerUser}")
-        stmt.execute("GRANT USAGE ON SCHEMA public TO r19_editor, r19_workflow, r19_runtime, r19_auditor")
     }
 
-    private fun ephemeralPassword(): String {
-        val bytes = ByteArray(24)
-        random.nextBytes(bytes)
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+    private fun revokeDisallowedMemberships(
+        stmt: Statement,
+        accounts: ServiceDbAccounts,
+    ) {
+        stmt.execute(
+            """
+            DO ${'$'}${'$'}
+            DECLARE
+                rec record;
+            BEGIN
+                FOR rec IN
+                    SELECT r.rolname AS role_name, m.rolname AS member_name, g.rolname AS grantor_name
+                    FROM pg_auth_members am
+                    JOIN pg_roles r ON r.oid = am.roleid
+                    JOIN pg_roles m ON m.oid = am.member
+                    JOIN pg_roles g ON g.oid = am.grantor
+                    WHERE (m.rolname = '${accounts.appUser}'
+                           AND r.rolname IN ('r19_editor', 'r19_workflow', 'r19_auditor'))
+                       OR (m.rolname = '${accounts.purgerUser}'
+                           AND r.rolname IN ('r19_editor', 'r19_workflow', 'r19_runtime', 'r19_auditor'))
+                       OR (m.rolname = '${accounts.migratorUser}'
+                           AND r.rolname IN ('r19_editor', 'r19_runtime', 'r19_auditor'))
+                    ORDER BY m.rolname, r.rolname, g.rolname
+                LOOP
+                    EXECUTE format(
+                        'REVOKE %I FROM %I GRANTED BY %I',
+                        rec.role_name,
+                        rec.member_name,
+                        rec.grantor_name
+                    );
+                END LOOP;
+            END
+            ${'$'}${'$'};
+            """.trimIndent(),
+        )
+    }
+
+    private fun verify(
+        stmt: Statement,
+        accounts: ServiceDbAccounts,
+    ) {
+        stmt.execute(
+            """
+            DO ${'$'}${'$'}
+            DECLARE
+                rec record;
+            BEGIN
+                FOR rec IN
+                    SELECT m.rolname AS member_name, r.rolname AS role_name
+                    FROM (
+                        SELECT '${accounts.appUser}'::text AS member_name, r.role_name
+                        FROM unnest(ARRAY['r19_editor', 'r19_workflow', 'r19_auditor']) AS r(role_name)
+                        UNION ALL
+                        SELECT '${accounts.purgerUser}'::text AS member_name, r.role_name
+                        FROM unnest(ARRAY['r19_editor', 'r19_workflow', 'r19_runtime', 'r19_auditor']) AS r(role_name)
+                        UNION ALL
+                        SELECT '${accounts.migratorUser}'::text AS member_name, r.role_name
+                        FROM unnest(ARRAY['r19_editor', 'r19_runtime', 'r19_auditor']) AS r(role_name)
+                    ) expected
+                    JOIN pg_roles m ON m.rolname = expected.member_name
+                    JOIN pg_roles r ON r.rolname = expected.role_name
+                    WHERE pg_has_role(m.oid, r.oid, 'MEMBER')
+                LOOP
+                    RAISE EXCEPTION 'Disallowed role membership remains: % is a member of %',
+                        rec.member_name, rec.role_name;
+                END LOOP;
+
+                IF NOT EXISTS (
+                    SELECT 1
+                    FROM pg_roles m
+                    WHERE m.rolname = '${accounts.migratorUser}'
+                      AND pg_has_role(m.oid, 'r19_workflow', 'MEMBER WITH ADMIN OPTION')
+                ) THEN
+                    RAISE EXCEPTION 'Migration account lacks ADMIN OPTION on r19_workflow: %',
+                        '${accounts.migratorUser}';
+                END IF;
+            END
+            ${'$'}${'$'};
+            """.trimIndent(),
+        )
     }
 }
