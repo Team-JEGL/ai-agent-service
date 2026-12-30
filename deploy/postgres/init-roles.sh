@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Provisions separated PostgreSQL databases, NOLOGIN functional roles, and three least-privilege
-# LOGIN accounts per service (migration owner, runtime app login, audit purger login).
+# Provisions separated PostgreSQL databases, NOLOGIN functional roles (including agent-only
+# r19_editor, r19_workflow, r19_runtime, r19_auditor), and three least-privilege LOGIN accounts
+# per service (migration owner, runtime app login, audit purger login).
 #
 # All passwords MUST be supplied via environment variables; no credentials are hardcoded.
 # Usable both as a Docker PostgreSQL entrypoint script (/docker-entrypoint-initdb.d/01-init-roles.sh)
@@ -47,6 +48,10 @@ validate_distinct_roles() {
     "NOLOGIN functional role (ai_gateway_audit_purger):ai_gateway_audit_purger"
     "NOLOGIN functional role (ai_agent_app):ai_agent_app"
     "NOLOGIN functional role (ai_agent_audit_purger):ai_agent_audit_purger"
+    "NOLOGIN functional role (r19_editor):r19_editor"
+    "NOLOGIN functional role (r19_workflow):r19_workflow"
+    "NOLOGIN functional role (r19_runtime):r19_runtime"
+    "NOLOGIN functional role (r19_auditor):r19_auditor"
     "AI_GATEWAY_MIGRATION_DB_USER:${AI_GATEWAY_MIGRATION_DB_USER}"
     "AI_GATEWAY_DB_USER:${AI_GATEWAY_DB_USER}"
     "AI_GATEWAY_AUDIT_PURGE_DB_USER:${AI_GATEWAY_AUDIT_PURGE_DB_USER}"
@@ -175,6 +180,51 @@ SELECT format('GRANT USAGE ON SCHEMA public TO %I, %I', :'app_role', :'purger_ro
 SQL
 }
 
+provision_agent_roles() {
+  local db_name="$1"
+  local migrator_user="$2"
+  local app_user="$3"
+  local purger_user="$4"
+
+  "$PSQL_BIN" "${PSQL_ADMIN_ARGS[@]}" --dbname "$db_name" \
+    -v migrator_user="$migrator_user" \
+    -v app_user="$app_user" \
+    -v purger_user="$purger_user" <<'SQL'
+DO $$
+DECLARE
+    role_name text;
+BEGIN
+    FOREACH role_name IN ARRAY ARRAY['r19_editor', 'r19_workflow', 'r19_runtime', 'r19_auditor'] LOOP
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role_name) THEN
+            BEGIN
+                EXECUTE format('CREATE ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE', role_name);
+            EXCEPTION WHEN duplicate_object OR unique_violation THEN
+                NULL;
+            END;
+        END IF;
+        EXECUTE format('ALTER ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE', role_name);
+    END LOOP;
+END
+$$;
+
+SELECT format(
+    'GRANT r19_workflow TO %I WITH ADMIN TRUE, INHERIT FALSE, SET FALSE',
+    :'migrator_user'
+)\gexec
+SELECT format('REVOKE r19_editor, r19_runtime, r19_auditor FROM %I', :'migrator_user')\gexec
+
+SELECT format(
+    'GRANT r19_runtime TO %I WITH ADMIN FALSE, INHERIT TRUE',
+    :'app_user'
+)\gexec
+SELECT format('REVOKE r19_editor, r19_workflow, r19_auditor FROM %I', :'app_user')\gexec
+
+SELECT format('REVOKE r19_editor, r19_workflow, r19_runtime, r19_auditor FROM %I', :'purger_user')\gexec
+
+GRANT USAGE ON SCHEMA public TO r19_editor, r19_workflow, r19_runtime, r19_auditor;
+SQL
+}
+
 provision_service \
   "$AI_GATEWAY_DB_NAME" \
   "ai_gateway_app" \
@@ -196,3 +246,9 @@ provision_service \
   "$AI_AGENT_DB_PASSWORD" \
   "$AI_AGENT_AUDIT_PURGE_DB_USER" \
   "$AI_AGENT_AUDIT_PURGE_DB_PASSWORD"
+
+provision_agent_roles \
+  "$AI_AGENT_DB_NAME" \
+  "$AI_AGENT_MIGRATION_DB_USER" \
+  "$AI_AGENT_DB_USER" \
+  "$AI_AGENT_AUDIT_PURGE_DB_USER"

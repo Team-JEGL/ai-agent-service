@@ -12,11 +12,18 @@ class InitRolesScriptTest {
     @TempDir
     lateinit var tempDir: Path
 
+    private data class PsqlInvocation(
+        val args: String,
+        val sql: String,
+    )
+
     private data class ScriptResult(
         val exitCode: Int,
         val stderr: String,
-        val psqlCalls: Int,
-    )
+        val invocations: List<PsqlInvocation>,
+    ) {
+        val psqlCalls: Int get() = invocations.size
+    }
 
     @Test
     fun `accepts login names at exact 63 UTF-8 byte boundary for ASCII and multibyte characters`() {
@@ -85,27 +92,79 @@ class InitRolesScriptTest {
         assertThat(exactAndExtended.stderr).contains("63-byte")
     }
 
+    @Test
+    fun `rejects login names colliding with agent r19 functional roles before calling psql`() {
+        val r19Roles = listOf("r19_editor", "r19_workflow", "r19_runtime", "r19_auditor")
+        val loginEnvVars =
+            listOf(
+                "AI_GATEWAY_MIGRATION_DB_USER",
+                "AI_GATEWAY_DB_USER",
+                "AI_GATEWAY_AUDIT_PURGE_DB_USER",
+                "AI_AGENT_MIGRATION_DB_USER",
+                "AI_AGENT_DB_USER",
+                "AI_AGENT_AUDIT_PURGE_DB_USER",
+            )
+
+        for (role in r19Roles) {
+            for (envVar in loginEnvVars) {
+                val result = runInitRoles(mapOf(envVar to role))
+                assertThat(result.exitCode).describedAs("envVar=%s role=%s", envVar, role).isNotEqualTo(0)
+                assertThat(result.psqlCalls).describedAs("envVar=%s role=%s", envVar, role).isEqualTo(0)
+                assertThat(result.stderr)
+                    .describedAs("envVar=%s role=%s", envVar, role)
+                    .contains("collision")
+                    .contains(role)
+            }
+        }
+    }
+
+    @Test
+    fun `provisions r19 roles only for ai_agent and never for ai_gateway`() {
+        val result = runInitRoles(emptyMap())
+
+        assertThat(result.exitCode).describedAs("stderr=%s", result.stderr).isEqualTo(0)
+        assertThat(result.psqlCalls).isEqualTo(EXPECTED_PSQL_CALLS)
+
+        val gatewayCalls = result.invocations.take(2)
+        gatewayCalls.forEach { call ->
+            assertThat(call.sql).doesNotContain("r19_")
+            assertThat(call.args).doesNotContain("r19_")
+        }
+
+        val agentRolesCall = result.invocations.last()
+        assertThat(agentRolesCall.args)
+            .contains("--dbname ai_agent")
+            .contains("-v migrator_user=ai_agent_migrator")
+            .contains("-v app_user=ai_agent_app_login")
+            .contains("-v purger_user=ai_agent_audit_purger_login")
+        assertThat(agentRolesCall.sql)
+            .contains("'r19_editor', 'r19_workflow', 'r19_runtime', 'r19_auditor'")
+            .contains("CREATE ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE")
+            .contains("ALTER ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE")
+            .contains("GRANT r19_workflow TO %I WITH ADMIN TRUE, INHERIT FALSE, SET FALSE")
+            .contains("REVOKE r19_editor, r19_runtime, r19_auditor FROM %I")
+            .contains("GRANT r19_runtime TO %I WITH ADMIN FALSE, INHERIT TRUE")
+            .contains("REVOKE r19_editor, r19_workflow, r19_auditor FROM %I")
+            .contains("REVOKE r19_editor, r19_workflow, r19_runtime, r19_auditor FROM %I")
+            .contains("GRANT USAGE ON SCHEMA public TO r19_editor, r19_workflow, r19_runtime, r19_auditor")
+    }
+
+    @Test
+    fun `running init-roles script twice emits identical psql calls`() {
+        val first = runInitRoles(emptyMap())
+        val second = runInitRoles(emptyMap())
+
+        assertThat(first.exitCode).describedAs("stderr=%s", first.stderr).isEqualTo(0)
+        assertThat(second.exitCode).describedAs("stderr=%s", second.stderr).isEqualTo(0)
+        assertThat(first.psqlCalls).isEqualTo(EXPECTED_PSQL_CALLS)
+        assertThat(second.invocations).isEqualTo(first.invocations)
+    }
+
     private fun runInitRoles(overrides: Map<String, String>): ScriptResult {
         val caseDir = Files.createTempDirectory(tempDir, "case")
-        val callsFile = caseDir.resolve("calls.log")
-        val mockPsql = caseDir.resolve("mock-psql")
-        Files.writeString(
-            mockPsql,
-            """
-            #!/usr/bin/env bash
-            set -euo pipefail
-            echo "CALL" >> "${callsFile.toAbsolutePath()}"
-            cat >/dev/null
-            """.trimIndent() + "\n",
-        )
-        Files.setPosixFilePermissions(
-            mockPsql,
-            setOf(
-                PosixFilePermission.OWNER_READ,
-                PosixFilePermission.OWNER_WRITE,
-                PosixFilePermission.OWNER_EXECUTE,
-            ),
-        )
+        val callsDir = Files.createDirectory(caseDir.resolve("calls"))
+        val countFile = caseDir.resolve("count")
+        val mockPsql = createMockPsql(caseDir, callsDir, countFile)
 
         val script = locateInitRolesScript()
         val processBuilder =
@@ -113,9 +172,11 @@ class InitRolesScriptTest {
                 .redirectOutput(ProcessBuilder.Redirect.DISCARD)
         val env = processBuilder.environment()
         listOf(
+            "AI_GATEWAY_DB_NAME",
             "AI_GATEWAY_MIGRATION_DB_USER",
             "AI_GATEWAY_DB_USER",
             "AI_GATEWAY_AUDIT_PURGE_DB_USER",
+            "AI_AGENT_DB_NAME",
             "AI_AGENT_MIGRATION_DB_USER",
             "AI_AGENT_DB_USER",
             "AI_AGENT_AUDIT_PURGE_DB_USER",
@@ -133,8 +194,47 @@ class InitRolesScriptTest {
         val stderr = process.errorStream.bufferedReader().readText()
         assertThat(process.waitFor(SCRIPT_TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue()
 
-        val calls = if (Files.exists(callsFile)) Files.readAllLines(callsFile).size else 0
-        return ScriptResult(process.exitValue(), stderr, calls)
+        val count = if (Files.exists(countFile)) Files.readString(countFile).trim().toInt() else 0
+        val invocations =
+            (1..count).map { idx ->
+                PsqlInvocation(
+                    args = Files.readString(callsDir.resolve("$idx.args")).trim(),
+                    sql = Files.readString(callsDir.resolve("$idx.sql")),
+                )
+            }
+        return ScriptResult(process.exitValue(), stderr, invocations)
+    }
+
+    private fun createMockPsql(
+        caseDir: Path,
+        callsDir: Path,
+        countFile: Path,
+    ): Path {
+        val mockPsql = caseDir.resolve("mock-psql")
+        Files.writeString(
+            mockPsql,
+            """
+            #!/usr/bin/env bash
+            set -euo pipefail
+            n=0
+            if [[ -f "${countFile.toAbsolutePath()}" ]]; then
+              n=${'$'}(cat "${countFile.toAbsolutePath()}")
+            fi
+            n=${'$'}((n + 1))
+            printf '%s' "${'$'}n" > "${countFile.toAbsolutePath()}"
+            printf '%s\n' "${'$'}*" > "${callsDir.toAbsolutePath()}/${'$'}n.args"
+            cat > "${callsDir.toAbsolutePath()}/${'$'}n.sql"
+            """.trimIndent() + "\n",
+        )
+        Files.setPosixFilePermissions(
+            mockPsql,
+            setOf(
+                PosixFilePermission.OWNER_READ,
+                PosixFilePermission.OWNER_WRITE,
+                PosixFilePermission.OWNER_EXECUTE,
+            ),
+        )
+        return mockPsql
     }
 
     private fun locateInitRolesScript(): Path {
@@ -154,7 +254,7 @@ class InitRolesScriptTest {
         private const val KOREAN_CHARS_FOR_66_BYTES = 22
         private const val ASCII_PREFIX_FOR_64_BYTES = 61
         private const val UTF8_66_BYTES = 66
-        private const val EXPECTED_PSQL_CALLS = 4
+        private const val EXPECTED_PSQL_CALLS = 5
         private const val SCRIPT_TIMEOUT_SECONDS = 30L
     }
 }

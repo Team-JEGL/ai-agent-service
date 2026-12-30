@@ -20,6 +20,8 @@ data class ServiceDbAccounts(
 
 /** One PostgreSQL container per test JVM, shared by every test class (one Test Guard set). */
 object TestDatabase {
+    private const val AGENT_PREFIX = "ai_agent"
+
     private val container: PostgreSQLContainer? =
         if (System.getenv("AI_TEST_JDBC_URL") == null) PostgreSQLContainer("postgres:18.7").apply { start() } else null
     private val random = SecureRandom()
@@ -52,10 +54,26 @@ object TestDatabase {
                     createFunctionalRoles(stmt, "${prefix}_app", "${prefix}_audit_purger")
                     createLoginRoles(stmt, accounts)
                     grantServicePrivileges(stmt, "${prefix}_app", "${prefix}_audit_purger", accounts)
+                    if (prefix == AGENT_PREFIX) {
+                        provisionAgentRoles(stmt, accounts)
+                    }
                 }
             }
             accounts
         }
+
+    /**
+     * Provisions or reconciles the agent-only NOLOGIN functional roles (`r19_editor`, `r19_workflow`,
+     * `r19_runtime`, `r19_auditor`) and their memberships on the given agent service accounts.
+     * Does not alter database/schema ownership or login passwords.
+     */
+    fun provisionAgentRoles(accounts: ServiceDbAccounts) {
+        DriverManager.getConnection(url, user, password).use { connection ->
+            connection.createStatement().use { stmt ->
+                provisionAgentRoles(stmt, accounts)
+            }
+        }
+    }
 
     private fun createFunctionalRoles(
         stmt: Statement,
@@ -136,6 +154,38 @@ object TestDatabase {
             ${'$'}${'$'};
             """.trimIndent(),
         )
+    }
+
+    private fun provisionAgentRoles(
+        stmt: Statement,
+        accounts: ServiceDbAccounts,
+    ) {
+        stmt.execute(
+            """
+            DO ${'$'}${'$'}
+            DECLARE
+                role_name text;
+            BEGIN
+                FOREACH role_name IN ARRAY ARRAY['r19_editor', 'r19_workflow', 'r19_runtime', 'r19_auditor'] LOOP
+                    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role_name) THEN
+                        BEGIN
+                            EXECUTE format('CREATE ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE', role_name);
+                        EXCEPTION WHEN duplicate_object OR unique_violation THEN
+                            NULL;
+                        END;
+                    END IF;
+                    EXECUTE format('ALTER ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE', role_name);
+                END LOOP;
+            END
+            ${'$'}${'$'};
+            """.trimIndent(),
+        )
+        stmt.execute("GRANT r19_workflow TO ${accounts.migratorUser} WITH ADMIN TRUE, INHERIT FALSE, SET FALSE")
+        stmt.execute("REVOKE r19_editor, r19_runtime, r19_auditor FROM ${accounts.migratorUser}")
+        stmt.execute("GRANT r19_runtime TO ${accounts.appUser} WITH ADMIN FALSE, INHERIT TRUE")
+        stmt.execute("REVOKE r19_editor, r19_workflow, r19_auditor FROM ${accounts.appUser}")
+        stmt.execute("REVOKE r19_editor, r19_workflow, r19_runtime, r19_auditor FROM ${accounts.purgerUser}")
+        stmt.execute("GRANT USAGE ON SCHEMA public TO r19_editor, r19_workflow, r19_runtime, r19_auditor")
     }
 
     private fun ephemeralPassword(): String {

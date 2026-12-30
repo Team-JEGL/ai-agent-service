@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Test
 import org.springframework.boot.WebApplicationType
 import org.springframework.boot.builder.SpringApplicationBuilder
 import org.springframework.context.ConfigurableApplicationContext
+import java.sql.DriverManager
 
 class GatewayDbPrivilegeStartupTest {
     private val accounts = GatewayTestProperties.accounts
@@ -31,6 +32,36 @@ class GatewayDbPrivilegeStartupTest {
     fun `startup succeeds when runtime datasource uses least-privilege app login`() {
         bootWith(accounts.appUser, accounts.appPassword).use { context ->
             assertThat(context.isActive).isTrue()
+        }
+    }
+
+    @Test
+    fun `gateway accounts hold no agent r19 functional roles`() {
+        DriverManager.getConnection(TestDatabase.url, TestDatabase.user, TestDatabase.password).use { connection ->
+            listOf(accounts.migratorUser, accounts.appUser, accounts.purgerUser).forEach { login ->
+                assertThat(heldR19Roles(connection, login))
+                    .describedAs("r19 roles held by %s", login)
+                    .isEmpty()
+            }
+        }
+    }
+
+    private fun heldR19Roles(
+        connection: java.sql.Connection,
+        login: String,
+    ): List<String> {
+        val sql =
+            """
+            SELECT r.rolname
+            FROM pg_roles r
+            WHERE r.rolname IN ('r19_editor', 'r19_workflow', 'r19_runtime', 'r19_auditor')
+              AND pg_has_role(?::name, r.oid, 'MEMBER')
+            """.trimIndent()
+        return connection.prepareStatement(sql).use { stmt ->
+            stmt.setString(1, login)
+            stmt.executeQuery().use { rs ->
+                buildList { while (rs.next()) add(rs.getString("rolname")) }
+            }
         }
     }
 
