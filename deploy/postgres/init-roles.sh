@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Provisions separated PostgreSQL databases, NOLOGIN functional roles, and three least-privilege
-# LOGIN accounts per service (migration owner, runtime app login, audit purger login).
+# Provisions separated PostgreSQL databases, NOLOGIN functional roles (including agent-only
+# r19_editor, r19_workflow, r19_runtime, r19_auditor), and three least-privilege LOGIN accounts
+# per service (migration owner, runtime app login, audit purger login).
 #
 # All passwords MUST be supplied via environment variables; no credentials are hardcoded.
 # Usable both as a Docker PostgreSQL entrypoint script (/docker-entrypoint-initdb.d/01-init-roles.sh)
@@ -47,6 +48,10 @@ validate_distinct_roles() {
     "NOLOGIN functional role (ai_gateway_audit_purger):ai_gateway_audit_purger"
     "NOLOGIN functional role (ai_agent_app):ai_agent_app"
     "NOLOGIN functional role (ai_agent_audit_purger):ai_agent_audit_purger"
+    "NOLOGIN functional role (r19_editor):r19_editor"
+    "NOLOGIN functional role (r19_workflow):r19_workflow"
+    "NOLOGIN functional role (r19_runtime):r19_runtime"
+    "NOLOGIN functional role (r19_auditor):r19_auditor"
     "AI_GATEWAY_MIGRATION_DB_USER:${AI_GATEWAY_MIGRATION_DB_USER}"
     "AI_GATEWAY_DB_USER:${AI_GATEWAY_DB_USER}"
     "AI_GATEWAY_AUDIT_PURGE_DB_USER:${AI_GATEWAY_AUDIT_PURGE_DB_USER}"
@@ -175,6 +180,90 @@ SELECT format('GRANT USAGE ON SCHEMA public TO %I, %I', :'app_role', :'purger_ro
 SQL
 }
 
+provision_agent_roles() {
+  local db_name="$1"
+  local migrator_user="$2"
+  local app_user="$3"
+  local purger_user="$4"
+
+  "$PSQL_BIN" "${PSQL_ADMIN_ARGS[@]}" --dbname "$db_name" \
+    -v db_name="$db_name" \
+    -v migrator_user="$migrator_user" \
+    -v app_user="$app_user" \
+    -v purger_user="$purger_user" <<'SQL'
+SELECT format('CREATE ROLE %I NOLOGIN', r.rolname)
+FROM unnest(ARRAY['r19_editor', 'r19_workflow', 'r19_runtime', 'r19_auditor']) AS r(rolname)
+WHERE NOT EXISTS (SELECT 1 FROM pg_roles p WHERE p.rolname = r.rolname)\gexec
+
+SELECT format(
+    'ALTER ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS',
+    r.rolname
+)
+FROM unnest(ARRAY['r19_editor', 'r19_workflow', 'r19_runtime', 'r19_auditor']) AS r(rolname)\gexec
+
+SELECT format(
+    'REVOKE %I FROM %I GRANTED BY %I',
+    r.rolname,
+    m.rolname,
+    g.rolname
+)
+FROM pg_auth_members am
+JOIN pg_roles r ON r.oid = am.roleid
+JOIN pg_roles m ON m.oid = am.member
+JOIN pg_roles g ON g.oid = am.grantor
+WHERE (m.rolname = :'app_user' AND r.rolname IN ('r19_editor', 'r19_workflow', 'r19_auditor'))
+   OR (m.rolname = :'purger_user' AND r.rolname IN ('r19_editor', 'r19_workflow', 'r19_runtime', 'r19_auditor'))
+   OR (m.rolname = :'migrator_user' AND r.rolname IN ('r19_editor', 'r19_runtime', 'r19_auditor'))
+ORDER BY m.rolname, r.rolname, g.rolname\gexec
+
+SELECT format(
+    'GRANT r19_workflow TO %I WITH ADMIN TRUE, INHERIT FALSE, SET FALSE',
+    :'migrator_user'
+)\gexec
+
+SELECT format(
+    'GRANT r19_runtime TO %I WITH ADMIN FALSE, INHERIT TRUE, SET FALSE',
+    :'app_user'
+)\gexec
+
+SELECT format(
+    'GRANT CONNECT ON DATABASE %I TO r19_editor, r19_workflow, r19_auditor',
+    :'db_name'
+)\gexec
+SELECT format('REVOKE CONNECT ON DATABASE %I FROM r19_runtime', :'db_name')\gexec
+GRANT USAGE ON SCHEMA public TO r19_editor, r19_workflow, r19_runtime, r19_auditor;
+
+SELECT format(
+    'DO $check$ BEGIN RAISE EXCEPTION %L; END $check$',
+    'Disallowed role membership remains: ' || m.rolname || ' is a member of ' || r.rolname
+)
+FROM (
+    SELECT :'app_user'::text AS member_name, r.role_name
+    FROM unnest(ARRAY['r19_editor', 'r19_workflow', 'r19_auditor']) AS r(role_name)
+    UNION ALL
+    SELECT :'purger_user'::text AS member_name, r.role_name
+    FROM unnest(ARRAY['r19_editor', 'r19_workflow', 'r19_runtime', 'r19_auditor']) AS r(role_name)
+    UNION ALL
+    SELECT :'migrator_user'::text AS member_name, r.role_name
+    FROM unnest(ARRAY['r19_editor', 'r19_runtime', 'r19_auditor']) AS r(role_name)
+) expected
+JOIN pg_roles m ON m.rolname = expected.member_name
+JOIN pg_roles r ON r.rolname = expected.role_name
+WHERE pg_has_role(m.oid, r.oid, 'MEMBER')\gexec
+
+SELECT format(
+    'DO $check$ BEGIN RAISE EXCEPTION %L; END $check$',
+    'Migration account lacks ADMIN OPTION on r19_workflow: ' || :'migrator_user'
+)
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM pg_roles m
+    WHERE m.rolname = :'migrator_user'
+      AND pg_has_role(m.oid, 'r19_workflow', 'MEMBER WITH ADMIN OPTION')
+)\gexec
+SQL
+}
+
 provision_service \
   "$AI_GATEWAY_DB_NAME" \
   "ai_gateway_app" \
@@ -196,3 +285,9 @@ provision_service \
   "$AI_AGENT_DB_PASSWORD" \
   "$AI_AGENT_AUDIT_PURGE_DB_USER" \
   "$AI_AGENT_AUDIT_PURGE_DB_PASSWORD"
+
+provision_agent_roles \
+  "$AI_AGENT_DB_NAME" \
+  "$AI_AGENT_MIGRATION_DB_USER" \
+  "$AI_AGENT_DB_USER" \
+  "$AI_AGENT_AUDIT_PURGE_DB_USER"
