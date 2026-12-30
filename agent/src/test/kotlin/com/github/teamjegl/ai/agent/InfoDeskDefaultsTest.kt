@@ -7,6 +7,8 @@ import com.github.teamjegl.ai.agent.infodesk.HandoffMemoService
 import com.github.teamjegl.ai.agent.infodesk.InfoDeskReplyService
 import com.github.teamjegl.ai.agent.infodesk.KeeperRole
 import com.github.teamjegl.ai.agent.infodesk.VillagePhase
+import com.github.teamjegl.ai.agent.lifecycle.AgentStore
+import com.github.teamjegl.ai.agent.lifecycle.KillSwitchService
 import com.github.teamjegl.ai.shared.ProblemException
 import com.github.teamjegl.ai.shared.TestClock
 import com.github.teamjegl.ai.shared.TestIssuer
@@ -34,6 +36,8 @@ class InfoDeskDefaultsTest
         private val properties: AgentProperties,
         private val memos: HandoffMemoService,
         private val desk: InfoDeskReplyService,
+        private val killSwitches: KillSwitchService,
+        private val agents: AgentStore,
         private val clock: TestClock,
         private val db: JdbcClient,
         mapper: ObjectMapper,
@@ -155,7 +159,20 @@ class InfoDeskDefaultsTest
             assertThat(shift["keeperRole"].asString()).isEqualTo("NIGHT_KEEPER")
             assertThat(shift["keeperUserId"].isNull).isTrue()
             assertThatThrownBy { desk.reply(ids.next(), "안녕하세요") }
-                .isInstanceOfSatisfying(ProblemException::class.java) { assertThat(it.code).isEqualTo("AI_INFO_DESK_UNSTAFFED") }
+                .isInstanceOfSatisfying(ProblemException::class.java) {
+                    assertThat(it.status).isEqualTo(503)
+                    assertThat(it.code).isEqualTo("AI_INFO_DESK_UNSTAFFED")
+                }
+            try {
+                InfoDeskFixtures.engageGlobal(killSwitches)
+                assertThatThrownBy { desk.reply(ids.next(), "안녕하세요") }
+                    .isInstanceOfSatisfying(ProblemException::class.java) {
+                        assertThat(it.status).isEqualTo(503)
+                        assertThat(it.code).isEqualTo("AI_INFO_DESK_UNSTAFFED")
+                    }
+            } finally {
+                InfoDeskFixtures.resetSwitches(killSwitches, agents)
+            }
         }
 
         companion object {

@@ -3,16 +3,21 @@ package com.github.teamjegl.ai.agent
 import com.github.teamjegl.ai.agent.InfoDeskFixtures.dayAgent
 import com.github.teamjegl.ai.agent.InfoDeskFixtures.kst
 import com.github.teamjegl.ai.agent.InfoDeskFixtures.nightAgent
+import com.github.teamjegl.ai.agent.gateway.InferenceResult
 import com.github.teamjegl.ai.agent.impression.ImpressionService
 import com.github.teamjegl.ai.agent.impression.ImpressionSignal
 import com.github.teamjegl.ai.agent.impression.ImpressionStage
 import com.github.teamjegl.ai.agent.infodesk.InfoDeskReply
 import com.github.teamjegl.ai.agent.infodesk.InfoDeskReplyService
+import com.github.teamjegl.ai.agent.lifecycle.AgentStore
+import com.github.teamjegl.ai.agent.lifecycle.KillSwitchService
+import com.github.teamjegl.ai.shared.ProblemException
 import com.github.teamjegl.ai.shared.TestClock
 import com.github.teamjegl.ai.shared.TestIssuer
 import com.github.teamjegl.common.core.UuidV7Generator
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
+import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
@@ -24,6 +29,7 @@ import org.springframework.jdbc.core.simple.JdbcClient
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
 import tools.jackson.databind.ObjectMapper
+import tools.jackson.databind.node.JsonNodeFactory
 import java.nio.file.Files
 import java.util.UUID
 
@@ -36,6 +42,8 @@ class ImpressionApiTest
         private val impressions: ImpressionService,
         private val desk: InfoDeskReplyService,
         private val model: RecordingModel,
+        private val killSwitches: KillSwitchService,
+        private val agents: AgentStore,
         private val clock: TestClock,
         private val db: JdbcClient,
         mapper: ObjectMapper,
@@ -50,9 +58,15 @@ class ImpressionApiTest
         @BeforeEach
         fun setUp() {
             InfoDeskFixtures.ensureKeepers()
+            InfoDeskFixtures.resetSwitches(killSwitches, agents)
             clock.now = kst("12:00")
-            model.calls.clear()
-            model.output = "Mock inference completed."
+            model.reset()
+        }
+
+        @AfterEach
+        fun tearDown() {
+            model.reset()
+            InfoDeskFixtures.resetSwitches(killSwitches, agents)
         }
 
         @Test
@@ -174,6 +188,40 @@ class ImpressionApiTest
             model.output = "그건 나중에 알려 줄게."
             assertThat(desk.reply(user, "질문")).isInstanceOf(InfoDeskReply.Held::class.java)
             assertThat(rows("ai_impression_signal", user)).isZero()
+        }
+
+        @Test
+        fun `stopping or expiring during inference does not record an impression signal`() {
+            impressions.agree(user)
+            val stopActions =
+                listOf<() -> Unit>(
+                    { InfoDeskFixtures.engageAgent(killSwitches, dayAgent) },
+                    { InfoDeskFixtures.engageGlobal(killSwitches) },
+                    { clock.now = kst("12:00", "2028-02-01") },
+                )
+            stopActions.forEach { stopDuringInference ->
+                clock.now = kst("12:00")
+                model.reset()
+                InfoDeskFixtures.resetSwitches(killSwitches, agents)
+                model.respond = {
+                    stopDuringInference()
+                    InferenceResult.Completed(UUID.randomUUID(), "Mock inference completed.", JsonNodeFactory.instance.objectNode())
+                }
+                assertThatThrownBy { desk.reply(user, "안녕하세요") }
+                    .isInstanceOfSatisfying(ProblemException::class.java) {
+                        assertThat(it.status).isEqualTo(409)
+                        assertThat(it.code).isEqualTo("AI_TASK_NOT_PERMITTED")
+                    }
+                assertThat(model.calls).hasSize(1)
+                assertThat(rows("ai_impression_signal", user)).isZero()
+            }
+
+            // Control: once running normally again, the impression feature really counts the answer.
+            clock.now = kst("12:00")
+            model.reset()
+            InfoDeskFixtures.resetSwitches(killSwitches, agents)
+            assertThat(desk.reply(user, "안녕하세요")).isInstanceOf(InfoDeskReply.Answered::class.java)
+            assertThat(rows("ai_impression_signal", user)).isEqualTo(1)
         }
 
         @Test
