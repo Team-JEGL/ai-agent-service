@@ -18,6 +18,8 @@ internal interface PersonaStore {
         beforeCommit: () -> Unit,
     )
 
+    fun inputRef(key: AppearanceKey): UUID?
+
     fun savedProfile(personaId: UUID): AiProfileSpec?
 }
 
@@ -63,12 +65,18 @@ internal class InMemoryPortraitStore :
         val profile: AiProfileSpec,
         val appearance: Appearance,
     ) {
+        val inputRef = UUID.randomUUID()
         var state = PortraitState.QUEUED
         var request: PortraitRequest? = null
         var attempt = 1
         var correction: Defect? = null
         var preview: PrivatePreview? = null
         var notification: PortraitResult.Failure? = null
+
+        fun fallback(reason: PortraitResult.Failure) {
+            notification = reason
+            state = PortraitState.DEFAULT
+        }
     }
 
     private val jobs = mutableMapOf<AppearanceKey, Job>()
@@ -100,6 +108,9 @@ internal class InMemoryPortraitStore :
         jobs[key] = staged
         latest[key.personaId] = key
     }
+
+    @Synchronized
+    override fun inputRef(key: AppearanceKey): UUID? = jobs[key]?.inputRef.takeIf { latest[key.personaId] == key }
 
     @Synchronized
     override fun savedProfile(personaId: UUID): AiProfileSpec? = jobs[latest[personaId]]?.profile
@@ -143,10 +154,10 @@ internal class InMemoryPortraitStore :
         val job = jobs.getValue(key)
         val approval = permission.approvalId
         if (approval == null) {
-            if (attempt == 2) fallback(job, PortraitResult.Failure.REJECTED)
+            if (attempt == 2) job.fallback(PortraitResult.Failure.REJECTED)
             return null
         }
-        val request = PortraitRequest(key, attempt, approval, UUID.randomUUID())
+        val request = PortraitRequest(key, attempt, approval, job.inputRef)
         job.request = request
         job.state = PortraitState.PROCESSING
         inputs[request.inputRef] = PrivateInput(job.appearance, job.correction)
@@ -168,7 +179,8 @@ internal class InMemoryPortraitStore :
         result: PortraitResult,
     ) {
         val job = jobs.getValue(request.key)
-        if (latest[request.key.personaId] != request.key || job.request?.inputRef != request.inputRef) return
+        if (latest[request.key.personaId] != request.key) return
+        if (job.attempt != request.attempt || job.request?.claimId != request.claimId) return
         inputs.remove(request.inputRef)
         job.request = null
         when (result) {
@@ -182,7 +194,7 @@ internal class InMemoryPortraitStore :
             }
 
             is PortraitResult.Failure -> {
-                fallback(job, result)
+                job.fallback(result)
             }
         }
     }
@@ -192,19 +204,11 @@ internal class InMemoryPortraitStore :
         defect: Defect,
     ) {
         if (job.attempt == 2) {
-            fallback(job, PortraitResult.Failure.REJECTED)
+            job.fallback(PortraitResult.Failure.REJECTED)
         } else {
             job.correction = defect
             job.attempt++
             job.state = PortraitState.QUEUED
         }
-    }
-
-    private fun fallback(
-        job: Job,
-        reason: PortraitResult.Failure,
-    ) {
-        job.notification = reason
-        job.state = PortraitState.DEFAULT
     }
 }

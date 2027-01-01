@@ -38,6 +38,8 @@ internal class PortraitRequest(
     val approvalId: UUID,
     val inputRef: UUID,
 ) {
+    val claimId = UUID.randomUUID()
+
     init {
         require(attempt in 1..2)
     }
@@ -71,11 +73,14 @@ internal class Permission(
 internal class PortraitEnvelopeV1(
     request: PortraitRequest,
 ) {
-    val personaId = request.key.personaId
-    val appearanceVersion = request.key.appearanceVersion
-    val attempt = request.attempt
-    val approvalId = request.approvalId
-    val inputRef = request.inputRef
+    val fields =
+        mapOf(
+            "persona_id" to request.key.personaId.toString(),
+            "appearance_version" to request.key.appearanceVersion,
+            "attempt" to request.attempt,
+            "approval_id" to request.approvalId.toString(),
+            "input_ref" to request.inputRef.toString(),
+        )
 }
 
 internal enum class ReservationV1 { ACCEPTED, COUNT_LIMIT, AMOUNT_LIMIT, PERSON_LIMIT, MONTH_LIMIT, REDRAW_DENIED }

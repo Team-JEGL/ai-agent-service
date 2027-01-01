@@ -8,7 +8,7 @@ R-19 생성·저장 경계는 `MockPersonaWriter.saveAiUser`로 모의한다. �
 | --- | --- |
 | persona_id, appearance_version, attempt | UUID, 양의 정수, 1 또는 2. 세 값이 제출 중복 방지 키다. |
 | approval_id | 각 시도 직전 확인한 승인 UUID. 재그림 허용 여부도 매번 확인한다. |
-| input_ref | 동기 모의 호출 동안만 유효한 UUID. resolve로 비공개 설정과 보정 사유를 읽는다. |
+| input_ref | 외모 저장 시 발급하는 불변 UUID. 승인 등록 전 PersonaStore.inputRef로 조회하며 재그림에도 그대로 쓴다. |
 
 기본 OFF이면 대기한다. ON에서 첫 승인 ID가 없으면 대기하고 재그림 승인 ID가 없으면 기본 그림과 알림을 남긴다. image-api가 승인 범위, 장수, 개인·월 금액과 중복 키를 원자적으로 확인·예약해야 한다. 실패·결과 불명도 사용량으로 유지한다. 이 저장소에서 잔액을 추정하거나 유료 모델을 호출하지 않는다.
 
@@ -19,8 +19,18 @@ R-19 생성·저장 경계는 `MockPersonaWriter.saveAiUser`로 모의한다. �
 ## 저장과 복구
 
 - R-19 모의 작성기는 PersonaStore.saveAndEnqueue를 호출한다. 공유 InMemoryPortraitStore가 프로필·외모·작업을 함께 준비하고 커밋 직전 예외가 나면 이전 버전을 그대로 둔다. 중복 저장은 같은 버전을 다시 활성화하지 않는다.
-- 워커마다 같은 PortraitStore를 주입한다. 선점 시 최신 버전·대기 상태·시도 번호를 한 번에 확인한다. prepare는 저장소 잠금 밖에서 실행한다. 완료 시 최신 버전과 선점별 input_ref가 모두 일치해야 결과를 반영한다. 버전 교체 시 이전 입력과 미리보기를 폐기한다.
+- 워커마다 같은 PortraitStore를 주입한다. 선점 시 최신 버전·대기 상태·시도 번호를 한 번에 확인한다. prepare는 저장소 잠금 밖에서 실행한다. 완료 시 최신 버전, attempt와 별도 내부 claimId가 모두 일치해야 결과를 반영한다. 버전 교체 시 이전 입력과 미리보기를 폐기한다.
 - 워커를 새로 만들어도 진행 중인 작업을 다시 선점하지 않는다. 중단된 시도를 확인한 복구 담당자가 recoverUnknown에 키와 시도 번호를 넘기면 기본 그림과 불명 알림을 남긴다. 자동 재시도나 시간 경과만으로 선점을 해제하지 않는다.
-- MockImageApiV1은 위 다섯 필드를 담은 요청을 받아 infrastructure의 예약 결정을 모의한다. 승인 장수·승인 금액·개인·월 한도 또는 재그림 권한 거절 시 공급자 모의를 호출하지 않는다. 시험은 정해진 거절 응답의 처리만 검증한다. 원장 계산과 실제 네트워크 직렬화는 검증하지 않는다.
+- MockImageApiV1은 위 다섯 필드를 담은 요청을 받아 infrastructure의 예약 결정을 모의한다. 승인 장수·승인 금액·개인·월 한도 또는 재그림 권한 거절 시 공급자 모의를 호출하지 않는다. 시험은 정해진 거절 응답의 처리만 검증한다. 원장 계산과 실제 네트워크 통신은 검증하지 않는다.
 
 같은 JVM의 저장소 객체를 공유하는 워커만 상태를 공유한다. 프로세스 종료 시 기록이 사라지며 별도 JVM 간 동시성은 보장하지 않는다. 실제 연결에는 DB 고유 제약과 조건부 갱신, 영속 알림, 인증된 비공개 입력 조회 및 image-api 제출 기록 대조가 필요하다.
+
+## 오프라인 JSON 계약
+
+PortraitContractV1은 위 다섯 필드만 snake_case로 직렬화한다. UUID는 표준 문자열로 유지한다. 선점 식별자는 내부에서만 사용한다. 비공개 원본은 불변이며 resolve는 처리 중에만 원본과 해당 시도의 별도 보정 사유를 제공한다.
+
+- `default_notify`는 reason으로 LIMIT, REJECTED, SAFETY, TIMEOUT, UNKNOWN을 받는다.
+- `private_preview`는 original_ref와 profile_ref가 모두 표준 UUID일 때만 검토 대상으로 받는다.
+- `redraw`는 defect로 Defect 열거명을 받는다. 추가 필드가 있는 미리보기·재그림, 격리·미확인 상태와 잘못된 본문은 UNKNOWN으로 처리한다.
+
+공통 합성 사례는 `agent/src/test/resources/portrait-v1.json`에 있다. 로컬 시험은 메모리 안에서 JSON 요청과 응답을 검증한다. 실제 infrastructure 실행과 연결하지 않으며 운영은 OFF다.

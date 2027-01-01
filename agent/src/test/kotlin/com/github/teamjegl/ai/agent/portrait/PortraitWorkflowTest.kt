@@ -223,10 +223,10 @@ class PortraitWorkflowTest {
                 }, port)
             repeat(2) { PortraitWorkflow(store, api) { _, _ -> grant }.process(id) }
             val request = requests.single()
-            assertEquals(id.personaId, request.personaId)
-            assertEquals(id.appearanceVersion, request.appearanceVersion)
-            assertEquals(1, request.attempt)
-            assertEquals(grant.approvalId, request.approvalId)
+            assertEquals(id.personaId.toString(), request.fields["persona_id"])
+            assertEquals(id.appearanceVersion, request.fields["appearance_version"])
+            assertEquals(1, request.fields["attempt"])
+            assertEquals(grant.approvalId.toString(), request.fields["approval_id"])
             assertEquals(PortraitState.DEFAULT, store.state(id))
             assertEquals(PortraitResult.Failure.LIMIT, store.notification(id))
             assertSame(profile, store.savedProfile(id.personaId))
@@ -244,7 +244,7 @@ class PortraitWorkflowTest {
             val attempts = mutableListOf<Int>()
             val api =
                 MockImageApiV1({
-                    attempts.add(it.attempt)
+                    attempts.add(it.fields.getValue("attempt") as Int)
                     ReservationV1.REDRAW_DENIED
                 }, port)
             repeat(2) {
@@ -270,11 +270,11 @@ class PortraitWorkflowTest {
         repeat(2) { PortraitWorkflow(store, api) { _, _ -> grant }.processPending() }
         val envelope = envelopes.single()
         val request = calls.single()
-        assertEquals(request.key.personaId, envelope.personaId)
-        assertEquals(request.key.appearanceVersion, envelope.appearanceVersion)
-        assertEquals(request.attempt, envelope.attempt)
-        assertEquals(request.approvalId, envelope.approvalId)
-        assertEquals(request.inputRef, envelope.inputRef)
+        assertEquals(request.key.personaId.toString(), envelope.fields["persona_id"])
+        assertEquals(request.key.appearanceVersion, envelope.fields["appearance_version"])
+        assertEquals(request.attempt, envelope.fields["attempt"])
+        assertEquals(request.approvalId.toString(), envelope.fields["approval_id"])
+        assertEquals(request.inputRef.toString(), envelope.fields["input_ref"])
         assertSame(prepared, store.preview(key)?.portrait)
     }
 }
