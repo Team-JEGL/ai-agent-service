@@ -66,3 +66,33 @@ internal class Permission(
     val enabled: Boolean = false,
     val approvalId: UUID? = null,
 )
+
+/** Flat private v1 envelope. UUIDs are opaque references, never URLs or prompt text. */
+internal class PortraitEnvelopeV1(
+    request: PortraitRequest,
+) {
+    val personaId = request.key.personaId
+    val appearanceVersion = request.key.appearanceVersion
+    val attempt = request.attempt
+    val approvalId = request.approvalId
+    val inputRef = request.inputRef
+}
+
+internal enum class ReservationV1 { ACCEPTED, COUNT_LIMIT, AMOUNT_LIMIT, PERSON_LIMIT, MONTH_LIMIT, REDRAW_DENIED }
+
+/** Scripted image-api reservation response. No local ledger or provider client. */
+internal class MockImageApiV1(
+    private val reserve: (PortraitEnvelopeV1) -> ReservationV1,
+    private val provider: PortraitPort,
+) : PortraitPort {
+    override fun prepare(request: PortraitRequest): PortraitResult =
+        when (reserve(PortraitEnvelopeV1(request))) {
+            ReservationV1.ACCEPTED -> provider.prepare(request)
+
+            ReservationV1.REDRAW_DENIED -> PortraitResult.Failure.REJECTED
+
+            ReservationV1.COUNT_LIMIT, ReservationV1.AMOUNT_LIMIT,
+            ReservationV1.PERSON_LIMIT, ReservationV1.MONTH_LIMIT,
+            -> PortraitResult.Failure.LIMIT
+        }
+}
